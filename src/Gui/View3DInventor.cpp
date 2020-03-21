@@ -369,6 +369,20 @@ bool View3DInventor::onMsg(const char* pMsg)
         _viewer->viewHome();
         return true;
     }
+    else if (strcmp("ViewVR", pMsg) == 0) {
+        _viewer->viewVR();
+        return true;
+    }
+    else if (strcmp("ViewOpenVR", pMsg) == 0) {
+        _viewer->viewOpenVR();
+        return true;
+    }
+    else if (strcmp("ViewXR", pMsg) == 0) {
+        _viewer->viewXR();
+        return true;
+    }
+    else if (strcmp("ViewSelection", pMsg) == 0) {
+        _viewer->viewSelection(ViewParams::instance()->getViewSelectionExtend());
         return true;
     }
     else if (strcmp("ViewSelectionExtend", pMsg) == 0) {
@@ -510,6 +524,28 @@ bool View3DInventor::onHasMsg(const char* pMsg) const
     else if (strcmp("ViewLeft", pMsg) == 0) {
         return true;
     }
+    else if (strcmp("ViewVR", pMsg) == 0) {
+#ifdef BUILD_VR
+        return true;
+#else
+        return false;
+#endif
+    }
+    else if (strcmp("ViewOpenVR", pMsg) == 0) {
+#ifdef BUILD_OPENVR
+        return true;
+#else
+        return false;
+#endif
+    }
+    else if (strcmp("ViewXR", pMsg) == 0) {
+#ifdef BUILD_OPENXR
+        return true;
+#else
+        return false;
+#endif
+    }
+    else if (strcmp("ViewRear", pMsg) == 0) {
         return true;
     }
     else if (strcmp("ViewRight", pMsg) == 0) {
