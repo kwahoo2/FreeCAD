@@ -369,8 +369,6 @@ bool View3DInventor::onMsg(const char* pMsg)
         _viewer->viewHome();
         return true;
     }
-    else if (strcmp("ViewSelection", pMsg) == 0) {
-        _viewer->viewSelection(ViewParams::instance()->getViewSelectionExtend());
         return true;
     }
     else if (strcmp("ViewSelectionExtend", pMsg) == 0) {
@@ -512,7 +510,6 @@ bool View3DInventor::onHasMsg(const char* pMsg) const
     else if (strcmp("ViewLeft", pMsg) == 0) {
         return true;
     }
-    else if (strcmp("ViewRear", pMsg) == 0) {
         return true;
     }
     else if (strcmp("ViewRight", pMsg) == 0) {

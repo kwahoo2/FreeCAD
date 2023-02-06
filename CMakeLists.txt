@@ -146,6 +146,10 @@ if(NOT FREECAD_LIBPACK_USE OR FREECAD_LIBPACK_CHECKFILE_CLBUNDLER OR FREECAD_LIB
     hdf5_clean_fortify_source()
 endif()
 
+if(BUILD_OPENVR)
+    find_package(OpenVR)
+endif(BUILD_OPENVR)
+
 SetLibraryVersions()
 SetGlobalCompilerAndLinkerSettings()
 

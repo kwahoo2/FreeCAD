@@ -2071,6 +2071,61 @@ bool StdViewDockUndockFullscreen::isActive()
     return true;
 }
 
+
+//===========================================================================
+// Std_ViewVR
+//===========================================================================
+DEF_STD_CMD_A(StdCmdViewVR)
+
+StdCmdViewVR::StdCmdViewVR()
+  : Command("Std_ViewVR")
+{
+    sGroup        = "Standard-View";
+    sMenuText     = QT_TR_NOOP("FreeCAD-VR");
+    sToolTipText  = QT_TR_NOOP("Extend the FreeCAD 3D Window to a Oculus Rift");
+    sWhatsThis    = "Std_ViewVR";
+    sStatusTip    = QT_TR_NOOP("Extend the FreeCAD 3D Window to a Oculus Rift");
+    eType         = Alter3DView;
+}
+
+void StdCmdViewVR::activated(int iMsg)
+{
+   Q_UNUSED(iMsg);
+   doCommand(Command::Gui,"Gui.SendMsgToActiveView(\"ViewVR\")");
+}
+
+bool StdCmdViewVR::isActive()
+{
+   return getGuiApplication()->sendHasMsgToActiveView("ViewVR");
+}
+
+//===========================================================================
+// Std_ViewOpenVR
+//===========================================================================
+DEF_STD_CMD_A(StdCmdViewOpenVR)
+
+StdCmdViewOpenVR::StdCmdViewOpenVR()
+  : Command("Std_ViewOpenVR")
+{
+    sGroup        = QT_TR_NOOP("Standard-View");
+    sMenuText     = QT_TR_NOOP("FreeCAD-OpenVR");
+    sToolTipText  = QT_TR_NOOP("Extend the FreeCAD 3D Window to an OpenVR headset");
+    sWhatsThis    = "Std_ViewOpenVR";
+    sStatusTip    = QT_TR_NOOP("Extend the FreeCAD 3D Window to an OpenVR headset");
+    eType         = Alter3DView;
+}
+
+void StdCmdViewOpenVR::activated(int iMsg)
+{
+    Q_UNUSED(iMsg);
+   doCommand(Command::Gui,"Gui.SendMsgToActiveView(\"ViewOpenVR\")");
+}
+
+bool StdCmdViewOpenVR::isActive(void)
+{
+   return getGuiApplication()->sendHasMsgToActiveView("ViewOpenVR");
+}
+
 //===========================================================================
 // Std_ViewScreenShot
 //===========================================================================
