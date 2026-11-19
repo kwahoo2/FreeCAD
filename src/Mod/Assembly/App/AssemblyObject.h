@@ -31,6 +31,7 @@
 #include <App/FeaturePython.h>
 #include <App/Part.h>
 #include <App/PropertyLinks.h>
+#include <Base/Vector3D.h>
 
 #include <OndselSolver/enum.h>
 
@@ -107,11 +108,16 @@ public:
     /// placement to targetPlacement that the joints allow. With freeRotation the target
     /// rotation is not enforced (ball-joint-like), so the solver may rotate the part
     /// away from the target rotation if that brings the position closer to the target.
+    /// grabPointLocal (in the part's local coordinates) is the "grab point": the target
+    /// position is applied to this point instead of the part's origin, so pulling moves
+    /// the part as if grabbed there; combined with freeRotation the grab point acts as
+    /// the pivot of the free rotation.
     Base::Placement dragPartToPlacement(
         App::DocumentObject* part,
         const Base::Placement& targetPlacement,
         bool enableUndo = false,
-        bool freeRotation = false
+        bool freeRotation = false,
+        const Base::Vector3d* grabPointLocal = nullptr
     );
     void savePlacementsForUndo();
     void undoSolve();

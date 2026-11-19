@@ -5,6 +5,7 @@ from typing import Any, Final
 
 from Base.Metadata import constmethod, export
 from Base.Placement import Placement
+from Base.Vector import Vector
 
 from App.Part import Part
 from App.DocumentObject import DocumentObject
@@ -168,6 +169,7 @@ class AssemblyObject(Part):
         targetPlacement: Placement,
         enableUndo: bool = False,
         freeRotation: bool = False,
+        grabPoint: Vector | None = None,
         /,
     ) -> Placement:
         """
@@ -186,10 +188,29 @@ class AssemblyObject(Part):
             rotation is left to the solver (ball-joint-like). This lets the position get
             closer to the target when the target rotation is not reachable.
             Defaults to `False`.
+            grabPoint: Optional App.Vector in the part's local coordinates — the "grab
+            point". The target position is applied to this point instead of the part's
+            origin, so the part moves as if pulled by this point. Combined with
+            freeRotation=True the grab point acts as the pivot of the free rotation.
+            Defaults to `None` (drag by the part's origin).
 
         Returns:
             The resulting App.Placement of the part, i.e. the nearest placement to
             targetPlacement that satisfies the joints.
+        """
+
+    @constmethod
+    def getJointsOfPart(self, part: DocumentObject, /) -> list[DocumentObject]:
+        """
+        Return the joints that connect the given part to other parts.
+
+        Useful to inspect which degrees of freedom a part has before dragging it.
+
+        Args:
+            part: The part whose joints are returned.
+
+        Returns:
+            A list of joint App.DocumentObject instances connected to the part.
         """
     Joints: Final[list]
     """A list of all joints this assembly has."""

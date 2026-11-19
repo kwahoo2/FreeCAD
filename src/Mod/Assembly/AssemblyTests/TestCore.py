@@ -847,3 +847,62 @@ class TestCore(AssemblyTestBase):
         self.assertAlmostEqual(res_free.Base.z, target.Base.z, places=5)
         # ... while the rotation is not forced to the unreachable 90 deg
         self.assertLess(res_free.Rotation.Angle, 0.01)
+
+    def _make_door(self):
+        """Base (grounded) + Door hinged to it by a revolute joint around global Z
+        through the origin. Door center at (1,0,1), handle (grab point) at global
+        (2,0,0) => local (1,0,-1)."""
+        base = self.assembly.newObject("Part::Box", "Base")
+        door = self.assembly.newObject("Part::Box", "Door")
+        door.Length = 2
+        door.Width = 0.2
+        door.Height = 2
+        door.Placement = App.Placement(App.Vector(1, 0, 1), App.Rotation())
+
+        ground = self.jointgroup.newObject("App::FeaturePython", "GroundedJoint")
+        JointObject.GroundedJoint(ground, base)
+        self.doc.recompute()
+
+        hinge = self.jointgroup.newObject("App::FeaturePython", "Hinge")
+        JointObject.Joint(hinge, JointObject.JointTypes.index("Revolute"))
+        hinge.Detach1 = True
+        hinge.Detach2 = True
+        hinge.Reference1 = (base, ["Face1"])
+        hinge.Reference2 = (door, ["Face1"])
+        # JCS Z = hinge axis (global Z), both JCS at global origin
+        hinge.Placement1 = App.Placement(App.Vector(0, 0, 0), App.Rotation())
+        hinge.Placement2 = door.Placement.inverse() * App.Placement(
+            App.Vector(0, 0, 0), App.Rotation()
+        )
+        self.doc.recompute()
+        self.assertEqual(self.assembly.solve(), 0)
+        return base, door
+
+    def test_get_joints_of_part(self):
+        """getJointsOfPart lists the joints (available degrees of freedom) of a part."""
+        base, door = self._make_door()
+        joints = self.assembly.getJointsOfPart(door)
+        self.assertEqual([j.JointType for j in joints], ["Revolute"])
+
+    def test_drag_part_to_placement_grab_point(self):
+        """grabPoint: pulling the handle in X/Y rotates the door around the Z hinge;
+        pulling in Z is an idle move (hinge axis blocks Z translation of the handle)."""
+        base, door = self._make_door()
+        handle_local = App.Vector(1, 0, -1)  # global handle (2, 0, 0) initially
+        handle_before = door.Placement.multVec(handle_local)
+
+        # pull the handle in +Y: handle target (2, 2, 0)
+        target = App.Placement(App.Vector(2, 2, 0), App.Rotation())
+        res = self.assembly.dragPartToPlacement(door, target, False, True, handle_local)
+        handle_after = res.multVec(handle_local)
+        d_before = (handle_before - target.Base).Length
+        d_after = (handle_after - target.Base).Length
+        self.assertLess(d_after, d_before)
+        # the door actually rotated around the Z hinge
+        self.assertGreater(res.Rotation.Angle, 0.3)
+
+        # pulling in Z is idle for a Z hinge: the handle keeps z = 0
+        target_z = App.Placement(App.Vector(2, 0, 5), App.Rotation())
+        res2 = self.assembly.dragPartToPlacement(door, target_z, False, True, handle_local)
+        handle2 = res2.multVec(handle_local)
+        self.assertAlmostEqual(handle2.z, 0, places=5)

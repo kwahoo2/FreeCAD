@@ -25,6 +25,7 @@
 #include "AssemblyObjectPy.cpp"
 
 #include <Base/PlacementPy.h>
+#include <Base/VectorPy.h>
 
 using namespace Assembly;
 
@@ -215,16 +216,18 @@ PyObject* AssemblyObjectPy::dragPartToPlacement(PyObject* args) const
     PyObject* pyTarget;
     PyObject* pyUndo = nullptr;
     PyObject* pyFreeRot = nullptr;
+    PyObject* pyGrab = nullptr;
 
     if (!PyArg_ParseTuple(
             args,
-            "O!O!|OO",
+            "O!O!|OOO",
             &(App::DocumentObjectPy::Type),
             &pyPart,
             &(Base::PlacementPy::Type),
             &pyTarget,
             &pyUndo,
-            &pyFreeRot
+            &pyFreeRot,
+            &pyGrab
         )) {
         return nullptr;
     }
@@ -248,6 +251,17 @@ PyObject* AssemblyObjectPy::dragPartToPlacement(PyObject* args) const
         return nullptr;
     }
 
+    const Base::Vector3d* grabPoint = nullptr;
+    Base::Vector3d grabVec;
+    if (pyGrab != nullptr && pyGrab != Py_None) {
+        if (!PyObject_TypeCheck(pyGrab, &(Base::VectorPy::Type))) {
+            PyErr_SetString(PyExc_TypeError, "grabPoint must be a Base.Vector or None");
+            return nullptr;
+        }
+        grabVec = *static_cast<Base::VectorPy*>(pyGrab)->getVectorPtr();
+        grabPoint = &grabVec;
+    }
+
     auto* part = static_cast<App::DocumentObjectPy*>(pyPart)->getDocumentObjectPtr();
     const auto* target = static_cast<Base::PlacementPy*>(pyTarget)->getPlacementPtr();
 
@@ -255,11 +269,31 @@ PyObject* AssemblyObjectPy::dragPartToPlacement(PyObject* args) const
     PY_TRY
     {
         result = this->getAssemblyObjectPtr()
-                     ->dragPartToPlacement(part, *target, enableUndo, freeRotation);
+                     ->dragPartToPlacement(part, *target, enableUndo, freeRotation, grabPoint);
     }
     PY_CATCH;
 
     return new Base::PlacementPy(new Base::Placement(result));
+}
+
+PyObject* AssemblyObjectPy::getJointsOfPart(PyObject* args) const
+{
+    PyObject* pyPart;
+
+    if (!PyArg_ParseTuple(args, "O!", &(App::DocumentObjectPy::Type), &pyPart)) {
+        return nullptr;
+    }
+
+    auto* part = static_cast<App::DocumentObjectPy*>(pyPart)->getDocumentObjectPtr();
+    std::vector<App::DocumentObject*> joints = getAssemblyObjectPtr()->getJointsOfPart(part);
+
+    Py::List ret;
+    for (auto* joint : joints) {
+        if (joint) {
+            ret.append(Py::Object(joint->getPyObject(), true));
+        }
+    }
+    return Py::new_reference_to(ret);
 }
 
 PyObject* AssemblyObjectPy::getDownstreamParts(PyObject* args) const

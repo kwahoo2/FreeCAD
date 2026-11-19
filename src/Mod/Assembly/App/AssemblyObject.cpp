@@ -782,7 +782,8 @@ Base::Placement AssemblyObject::dragPartToPlacement(
     App::DocumentObject* part,
     const Base::Placement& targetPlacement,
     bool enableUndo,
-    bool freeRotation
+    bool freeRotation,
+    const Base::Vector3d* grabPointLocal
 )
 {
     if (!part) {
@@ -831,7 +832,16 @@ Base::Placement AssemblyObject::dragPartToPlacement(
     // system and lets the solver find the nearest placement the joints allow.
     // With freeRotation only the position is steered towards the target; the
     // rotation is left to the solver (ball-joint-like).
-    plcProp->setValue(targetPlacement);
+    Base::Placement plcToSet = targetPlacement;
+    if (grabPointLocal) {
+        // Aim so that the grab point (local coordinates of the part) lands on the target
+        // position: the part origin is offset by -rot * grabPoint. With freeRotation the
+        // current rotation is used, making the grab point the pivot of the free rotation.
+        Base::Rotation rot = freeRotation ? plcProp->getValue().getRotation()
+                                          : targetPlacement.getRotation();
+        plcToSet = Base::Placement(targetPlacement.getPosition() - rot.multVec(*grabPointLocal), rot);
+    }
+    plcProp->setValue(plcToSet);
     doDragStep(freeRotation);
 
     postDrag();
