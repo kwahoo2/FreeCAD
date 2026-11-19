@@ -96,15 +96,22 @@ public:
     int updateForFrame(size_t index);
     size_t numberOfFrames();
     void preDrag(std::vector<App::DocumentObject*> dragParts);
-    void doDragStep();
+    /// When positionOnly is true, the dragged parts are only steered towards their
+    /// target position; their rotation is left to the solver (ball-joint-like), which
+    /// can bring the position closer to the target when the target rotation is
+    /// not reachable.
+    void doDragStep(bool positionOnly = false);
     void postDrag();
     /// Drag a part towards targetPlacement (global coordinates) the same way a 3D mouse
     /// drag does, and return the resulting placement of the part, i.e. the nearest
-    /// placement to targetPlacement that the joints allow.
+    /// placement to targetPlacement that the joints allow. With freeRotation the target
+    /// rotation is not enforced (ball-joint-like), so the solver may rotate the part
+    /// away from the target rotation if that brings the position closer to the target.
     Base::Placement dragPartToPlacement(
         App::DocumentObject* part,
         const Base::Placement& targetPlacement,
-        bool enableUndo = false
+        bool enableUndo = false,
+        bool freeRotation = false
     );
     void savePlacementsForUndo();
     void undoSolve();

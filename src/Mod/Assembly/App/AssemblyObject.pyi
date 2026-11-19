@@ -163,7 +163,12 @@ class AssemblyObject(Part):
 
     @constmethod
     def dragPartToPlacement(
-        self, part: DocumentObject, targetPlacement: Placement, enableUndo: bool = False, /
+        self,
+        part: DocumentObject,
+        targetPlacement: Placement,
+        enableUndo: bool = False,
+        freeRotation: bool = False,
+        /,
     ) -> Placement:
         """
         Drag a part towards a target placement in 3D and return the nearest feasible placement.
@@ -177,6 +182,10 @@ class AssemblyObject(Part):
             targetPlacement: The desired global placement of the part.
             enableUndo: Whether to save the initial placements so that undoSolve() can
             restore them. Defaults to `False`.
+            freeRotation: If True, only the position is steered towards the target and the
+            rotation is left to the solver (ball-joint-like). This lets the position get
+            closer to the target when the target rotation is not reachable.
+            Defaults to `False`.
 
         Returns:
             The resulting App.Placement of the part, i.e. the nearest placement to

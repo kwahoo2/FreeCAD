@@ -644,7 +644,7 @@ void AssemblyObject::prepareMbdForIslandDrag(std::vector<App::DocumentObject*> d
     }
 }
 
-void AssemblyObject::doDragStep()
+void AssemblyObject::doDragStep(bool positionOnly)
 {
     if (!mbdAssembly || draggedParts.empty()) {
         return;
@@ -680,13 +680,19 @@ void AssemblyObject::doDragStep()
                 std::make_shared<FullColumn<double>>(ListD {pos.x, pos.y, pos.z})
             );
 
-            Base::Rotation rot = plc.getRotation();
-            Base::Matrix4D mat;
-            rot.getValue(mat);
-            Base::Vector3d r0 = mat.getRow(0);
-            Base::Vector3d r1 = mat.getRow(1);
-            Base::Vector3d r2 = mat.getRow(2);
-            mbdPart->updateMbDFromRotationMatrix(r0.x, r0.y, r0.z, r1.x, r1.y, r1.z, r2.x, r2.y, r2.z);
+            // With positionOnly the rotation is not steered towards the target:
+            // the solver keeps the current rotation of the dragged part (like a
+            // ball joint only constraining the position), so the position can get
+            // closer to the target when the target rotation is not reachable.
+            if (!positionOnly) {
+                Base::Rotation rot = plc.getRotation();
+                Base::Matrix4D mat;
+                rot.getValue(mat);
+                Base::Vector3d r0 = mat.getRow(0);
+                Base::Vector3d r1 = mat.getRow(1);
+                Base::Vector3d r2 = mat.getRow(2);
+                mbdPart->updateMbDFromRotationMatrix(r0.x, r0.y, r0.z, r1.x, r1.y, r1.z, r2.x, r2.y, r2.z);
+            }
         }
 
         // Timing mbdAssembly->runDragStep()
@@ -775,7 +781,8 @@ void AssemblyObject::postDrag()
 Base::Placement AssemblyObject::dragPartToPlacement(
     App::DocumentObject* part,
     const Base::Placement& targetPlacement,
-    bool enableUndo
+    bool enableUndo,
+    bool freeRotation
 )
 {
     if (!part) {
@@ -822,8 +829,10 @@ Base::Placement AssemblyObject::dragPartToPlacement(
 
     // Hand the requested target to the solver. doDragStep() feeds it to the MbD
     // system and lets the solver find the nearest placement the joints allow.
+    // With freeRotation only the position is steered towards the target; the
+    // rotation is left to the solver (ball-joint-like).
     plcProp->setValue(targetPlacement);
-    doDragStep();
+    doDragStep(freeRotation);
 
     postDrag();
     updateSolveStatus();

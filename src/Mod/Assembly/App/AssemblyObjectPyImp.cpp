@@ -214,26 +214,38 @@ PyObject* AssemblyObjectPy::dragPartToPlacement(PyObject* args) const
     PyObject* pyPart;
     PyObject* pyTarget;
     PyObject* pyUndo = nullptr;
+    PyObject* pyFreeRot = nullptr;
 
     if (!PyArg_ParseTuple(
             args,
-            "O!O!|O",
+            "O!O!|OO",
             &(App::DocumentObjectPy::Type),
             &pyPart,
             &(Base::PlacementPy::Type),
             &pyTarget,
-            &pyUndo
+            &pyUndo,
+            &pyFreeRot
         )) {
         return nullptr;
     }
 
-    bool enableUndo = false;
-    if (pyUndo != nullptr) {
-        if (!PyBool_Check(pyUndo)) {
-            PyErr_SetString(PyExc_TypeError, "enableUndo must be a bool");
-            return nullptr;
+    auto parseBool = [](PyObject* obj, const char* name, bool& out) -> bool {
+        if (obj == nullptr) {
+            return true;
         }
-        enableUndo = Base::asBoolean(pyUndo);
+        if (!PyBool_Check(obj)) {
+            PyErr_SetString(PyExc_TypeError, name);
+            return false;
+        }
+        out = Base::asBoolean(obj);
+        return true;
+    };
+
+    bool enableUndo = false;
+    bool freeRotation = false;
+    if (!parseBool(pyUndo, "enableUndo must be a bool", enableUndo)
+        || !parseBool(pyFreeRot, "freeRotation must be a bool", freeRotation)) {
+        return nullptr;
     }
 
     auto* part = static_cast<App::DocumentObjectPy*>(pyPart)->getDocumentObjectPtr();
@@ -242,7 +254,8 @@ PyObject* AssemblyObjectPy::dragPartToPlacement(PyObject* args) const
     Base::Placement result;
     PY_TRY
     {
-        result = this->getAssemblyObjectPtr()->dragPartToPlacement(part, *target, enableUndo);
+        result = this->getAssemblyObjectPtr()
+                     ->dragPartToPlacement(part, *target, enableUndo, freeRotation);
     }
     PY_CATCH;
 

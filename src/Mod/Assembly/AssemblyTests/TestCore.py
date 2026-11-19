@@ -800,3 +800,50 @@ class TestCore(AssemblyTestBase):
 
         with self.assertRaises(Exception):
             self.assembly.dragPartToPlacement(other, App.Placement())
+
+    def _make_slider_z(self):
+        """Base (grounded) + Box connected by a slider along global Z."""
+        base = self.assembly.newObject("Part::Box", "Base")
+        box = self.assembly.newObject("Part::Box", "Box")
+        box.Placement = App.Placement(App.Vector(0, 0, 10), App.Rotation())
+
+        ground = self.jointgroup.newObject("App::FeaturePython", "GroundedJoint")
+        JointObject.GroundedJoint(ground, base)
+        self.doc.recompute()
+
+        slider = self.jointgroup.newObject("App::FeaturePython", "SliderZ")
+        JointObject.Joint(slider, JointObject.JointTypes.index("Slider"))
+        slider.Detach1 = True
+        slider.Detach2 = True
+        slider.Reference1 = (base, ["Face1"])
+        slider.Reference2 = (box, ["Face1"])
+        # JCS Z = global Z -> slider axis is Z
+        slider.Placement1 = App.Placement(App.Vector(), App.Rotation())
+        slider.Placement2 = App.Placement(App.Vector(), App.Rotation())
+        self.doc.recompute()
+        self.assertEqual(self.assembly.solve(), 0)
+        return base, box
+
+    def test_drag_part_to_placement_free_rotation(self):
+        """freeRotation=True leaves the rotation to the solver (ball-joint-like), so the
+        position can get closer to the target when the target rotation is unreachable."""
+        base, box = self._make_slider_z()
+        # target position is reachable along the slider axis, target rotation (90 deg)
+        # is not reachable: a slider fixes the relative orientation
+        target = App.Placement(App.Vector(0, 0, 50), App.Rotation(App.Vector(1, 0, 0), 90))
+
+        res_strict = self.assembly.dragPartToPlacement(box, target, True, False)
+        d_strict = (res_strict.Base - target.Base).Length
+        self.assembly.undoSolve()
+
+        res_free = self.assembly.dragPartToPlacement(box, target, True, True)
+        d_free = (res_free.Base - target.Base).Length
+
+        # freeRotation must be at least as close to the target position as the strict drag
+        self.assertLessEqual(d_free, d_strict + 1e-6)
+        # the slider allows reaching the target position along Z ...
+        self.assertAlmostEqual(res_free.Base.x, target.Base.x, places=5)
+        self.assertAlmostEqual(res_free.Base.y, target.Base.y, places=5)
+        self.assertAlmostEqual(res_free.Base.z, target.Base.z, places=5)
+        # ... while the rotation is not forced to the unreachable 90 deg
+        self.assertLess(res_free.Rotation.Angle, 0.01)
