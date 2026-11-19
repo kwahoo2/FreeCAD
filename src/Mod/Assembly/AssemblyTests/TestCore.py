@@ -724,3 +724,79 @@ class TestCore(AssemblyTestBase):
 
     def test_link_array_joint_on_point_pattern(self):
         self._check_pattern_array_joint("Point")
+
+    def test_drag_part_to_placement_free_part(self):
+        """A free (unconnected) part can be dragged exactly to the requested placement."""
+        box = self.assembly.newObject("Part::Box", "Box")
+        self.doc.recompute()
+
+        target = App.Placement(App.Vector(5, 6, 7), App.Rotation(App.Vector(0, 0, 1), 30))
+        result = self.assembly.dragPartToPlacement(box, target)
+
+        self.assertTrue(
+            result.isSame(target, 1e-7),
+            "returned placement {} differs from target {}".format(result, target),
+        )
+        self.assertTrue(
+            box.Placement.isSame(target, 1e-7),
+            "part placement {} differs from target {}".format(box.Placement, target),
+        )
+
+    def test_drag_part_to_placement_fixed_joint_returns_nearest(self):
+        """A part fixed to a grounded part cannot move: the solver returns the current
+        (nearest feasible) placement instead of the unreachable target."""
+        box1 = self.assembly.newObject("Part::Box", "Box1")
+        box2 = self.assembly.newObject("Part::Box", "Box2")
+
+        ground = self.jointgroup.newObject("App::FeaturePython", "GroundedJoint")
+        JointObject.GroundedJoint(ground, box1)
+        self.doc.recompute()
+
+        joint = self.jointgroup.newObject("App::FeaturePython", "FixedJoint")
+        JointObject.Joint(joint, 0)
+        joint.Proxy.setJointConnectors(
+            joint,
+            [
+                [box1, ["Face6", "Vertex7"]],
+                [box2, ["Face6", "Vertex7"]],
+            ],
+        )
+        self.doc.recompute()
+        self.assertEqual(self.assembly.solve(), 0)
+
+        solvedPlc = box2.Placement
+        target = App.Placement(App.Vector(100, 200, 300), App.Rotation(App.Vector(1, 0, 0), 90))
+        result = self.assembly.dragPartToPlacement(box2, target)
+
+        self.assertTrue(
+            result.isSame(solvedPlc, 1e-6),
+            "expected nearest feasible placement {}, got {}".format(solvedPlc, result),
+        )
+        self.assertFalse(result.isSame(target, 1e-6))
+        self.assertTrue(box2.Placement.isSame(solvedPlc, 1e-6))
+
+    def test_drag_part_to_placement_enable_undo(self):
+        """With enableUndo=True, undoSolve() restores the placement from before the drag."""
+        box = self.assembly.newObject("Part::Box", "Box")
+        self.doc.recompute()
+        initial = box.Placement
+
+        target = App.Placement(App.Vector(1, 2, 3), App.Rotation())
+        result = self.assembly.dragPartToPlacement(box, target, True)
+        self.assertTrue(result.isSame(target, 1e-7))
+        self.assertTrue(box.Placement.isSame(target, 1e-7))
+
+        self.assembly.undoSolve()
+        self.assertTrue(
+            box.Placement.isSame(initial, 1e-7),
+            "after undoSolve placement is {}, expected {}".format(box.Placement, initial),
+        )
+
+    def test_drag_part_to_placement_rejects_foreign_part(self):
+        """A part that does not belong to the assembly is rejected."""
+        self.assembly.newObject("Part::Box", "Box")
+        other = self.doc.addObject("Part::Box", "Other")
+        self.doc.recompute()
+
+        with self.assertRaises(Exception):
+            self.assembly.dragPartToPlacement(other, App.Placement())

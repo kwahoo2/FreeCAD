@@ -37,6 +37,7 @@
 #include <App/Link.h>
 #include <App/PropertyPythonObject.h>
 #include <Base/Console.h>
+#include <Base/Exception.h>
 #include <Base/Placement.h>
 #include <Base/Rotation.h>
 #include <Base/Tools.h>
@@ -247,6 +248,10 @@ void setGearJointCarrierMarkerIfAvailable(
         gearJoint->setMarkerK(fullMarkerNameK);
     }
 }
+
+// Defined further below, next to setNewPlacements(); declared here so the drag
+// helpers can reject non-finite solver targets as well.
+bool isFinitePlacement(const Base::Placement& plc);
 
 }  // namespace
 
@@ -765,6 +770,65 @@ void AssemblyObject::postDrag()
 
     mbdAssembly->runPostDrag();  // Do this after last drag
     purgeTouched();
+}
+
+Base::Placement AssemblyObject::dragPartToPlacement(
+    App::DocumentObject* part,
+    const Base::Placement& targetPlacement,
+    bool enableUndo
+)
+{
+    if (!part) {
+        FC_THROWM(Base::ValueError, "dragPartToPlacement: part must not be null");
+    }
+
+    std::vector<App::DocumentObject*> group = Group.getValues();
+    if (std::ranges::find(group, part) == group.end()) {
+        FC_THROWM(
+            Base::ValueError,
+            "dragPartToPlacement: '" << part->getFullName() << "' is not a part of assembly '"
+                                     << getFullName() << "'"
+        );
+    }
+
+    if (!isFinitePlacement(targetPlacement)) {
+        FC_THROWM(Base::ValueError, "dragPartToPlacement: target placement contains non-finite values");
+    }
+
+    auto* plcProp = part->getPlacementProperty();
+    if (!plcProp) {
+        FC_THROWM(
+            Base::ValueError,
+            "dragPartToPlacement: '" << part->getFullName() << "' has no placement property"
+        );
+    }
+
+    // Prepare the solver the same way a 3D mouse drag does: connected parts are
+    // solved first, free-floating parts get an island-drag MBD setup. This also
+    // fills objectPartMap, which savePlacementsForUndo() relies on.
+    preDrag({part});
+
+    if (enableUndo) {
+        savePlacementsForUndo();
+        // Free-floating parts are not in objectPartMap when there are no joints;
+        // still record the dragged part itself so undoSolve() can restore it.
+        auto it = std::ranges::find_if(previousPositions, [part](const auto& p) {
+            return p.first == part;
+        });
+        if (it == previousPositions.end()) {
+            previousPositions.push_back({part, plcProp->getValue()});
+        }
+    }
+
+    // Hand the requested target to the solver. doDragStep() feeds it to the MbD
+    // system and lets the solver find the nearest placement the joints allow.
+    plcProp->setValue(targetPlacement);
+    doDragStep();
+
+    postDrag();
+    updateSolveStatus();
+
+    return getPlacementFromProp(part, "Placement");
 }
 
 void AssemblyObject::savePlacementsForUndo()

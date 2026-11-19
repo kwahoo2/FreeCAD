@@ -98,6 +98,14 @@ public:
     void preDrag(std::vector<App::DocumentObject*> dragParts);
     void doDragStep();
     void postDrag();
+    /// Drag a part towards targetPlacement (global coordinates) the same way a 3D mouse
+    /// drag does, and return the resulting placement of the part, i.e. the nearest
+    /// placement to targetPlacement that the joints allow.
+    Base::Placement dragPartToPlacement(
+        App::DocumentObject* part,
+        const Base::Placement& targetPlacement,
+        bool enableUndo = false
+    );
     void savePlacementsForUndo();
     void undoSolve();
     void clearUndo();

@@ -24,6 +24,8 @@
 #include "AssemblyObjectPy.h"
 #include "AssemblyObjectPy.cpp"
 
+#include <Base/PlacementPy.h>
+
 using namespace Assembly;
 
 // returns a string which represents the object e.g. when printed in python
@@ -205,6 +207,46 @@ Py::List AssemblyObjectPy::getJoints() const
     }
 
     return ret;
+}
+
+PyObject* AssemblyObjectPy::dragPartToPlacement(PyObject* args) const
+{
+    PyObject* pyPart;
+    PyObject* pyTarget;
+    PyObject* pyUndo = nullptr;
+
+    if (!PyArg_ParseTuple(
+            args,
+            "O!O!|O",
+            &(App::DocumentObjectPy::Type),
+            &pyPart,
+            &(Base::PlacementPy::Type),
+            &pyTarget,
+            &pyUndo
+        )) {
+        return nullptr;
+    }
+
+    bool enableUndo = false;
+    if (pyUndo != nullptr) {
+        if (!PyBool_Check(pyUndo)) {
+            PyErr_SetString(PyExc_TypeError, "enableUndo must be a bool");
+            return nullptr;
+        }
+        enableUndo = Base::asBoolean(pyUndo);
+    }
+
+    auto* part = static_cast<App::DocumentObjectPy*>(pyPart)->getDocumentObjectPtr();
+    const auto* target = static_cast<Base::PlacementPy*>(pyTarget)->getPlacementPtr();
+
+    Base::Placement result;
+    PY_TRY
+    {
+        result = this->getAssemblyObjectPtr()->dragPartToPlacement(part, *target, enableUndo);
+    }
+    PY_CATCH;
+
+    return new Base::PlacementPy(new Base::Placement(result));
 }
 
 PyObject* AssemblyObjectPy::getDownstreamParts(PyObject* args) const

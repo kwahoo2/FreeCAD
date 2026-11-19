@@ -4,6 +4,7 @@
 from typing import Any, Final
 
 from Base.Metadata import constmethod, export
+from Base.Placement import Placement
 
 from App.Part import Part
 from App.DocumentObject import DocumentObject
@@ -158,6 +159,28 @@ class AssemblyObject(Part):
 
         Returns:
             A list of App.DocumentObject instances representing the downstream parts.
+        """
+
+    @constmethod
+    def dragPartToPlacement(
+        self, part: DocumentObject, targetPlacement: Placement, enableUndo: bool = False, /
+    ) -> Placement:
+        """
+        Drag a part towards a target placement in 3D and return the nearest feasible placement.
+
+        The target placement is interpreted in global (assembly) coordinates, i.e. the same
+        coordinate system that is used when dragging a part with the mouse in the 3D view.
+        The solver moves the part as close to the target as the joints allow.
+
+        Args:
+            part: The part to move. Must belong to this assembly.
+            targetPlacement: The desired global placement of the part.
+            enableUndo: Whether to save the initial placements so that undoSolve() can
+            restore them. Defaults to `False`.
+
+        Returns:
+            The resulting App.Placement of the part, i.e. the nearest placement to
+            targetPlacement that satisfies the joints.
         """
     Joints: Final[list]
     """A list of all joints this assembly has."""
