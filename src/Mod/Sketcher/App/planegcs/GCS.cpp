@@ -483,6 +483,7 @@ System::System()
     , maxIterRedundant(100)
     , sketchSizeMultiplier(false)
     , sketchSizeMultiplierRedundant(false)
+    , relativeTolerances(true)
     , convergence(1e-10)
     , convergenceRedundant(1e-10)
     , qrAlgorithm(EigenSparseQR)
@@ -1980,6 +1981,7 @@ SolveStatus System::solve_BFGS(SubSystem* subsys, bool isRedundantsolving)
 
     // Initial unknowns vector and initial gradient vector
     subsys->getParams(x);
+    const double xscale = relativeTolerances ? std::max(1.0, x.norm()) : 1.0;
     subsys->calcGrad(grad);
 
     // Initial search direction opposed to gradient (steepest-descent)
@@ -2012,7 +2014,7 @@ SolveStatus System::solve_BFGS(SubSystem* subsys, bool isRedundantsolving)
 
     for (int iter = 1; iter < maxIterNumber; ++iter) {
         h_norm = h.norm();
-        if (h_norm <= convCriterion || err <= smallF) {
+        if (h_norm <= convCriterion * (xscale + convCriterion) || err <= smallF) {
             if (debugMode == IterationLevel) {
                 std::stringstream stream;
                 stream << "BFGS Converged!!: "
@@ -2077,7 +2079,7 @@ SolveStatus System::solve_BFGS(SubSystem* subsys, bool isRedundantsolving)
     if (err <= smallF) {
         return SolveStatus::Success;
     }
-    if (h.norm() <= convCriterion) {
+    if (h.norm() <= convCriterion * (xscale + convCriterion)) {
         return SolveStatus::Converged;
     }
     return SolveStatus::Failed;
@@ -2105,6 +2107,7 @@ SolveStatus System::solve_LM(SubSystem* subsys, bool isRedundantsolving)
     subsys->redirectParams();
 
     subsys->getParams(x);
+    const double xscale = relativeTolerances ? std::max(1.0, x.norm()) : 1.0;
     subsys->calcResidual(e);
     e *= -1;
 
@@ -2138,7 +2141,7 @@ SolveStatus System::solve_LM(SubSystem* subsys, bool isRedundantsolving)
     for (iter = 0; iter < maxIterNumber && !stop; ++iter) {
         // check error
         double err = e.squaredNorm();
-        if (err <= eps * eps) {
+        if (err <= eps * eps * xscale * xscale) {
             // error is small, Success
             stop = 1;
             break;
@@ -2160,7 +2163,7 @@ SolveStatus System::solve_LM(SubSystem* subsys, bool isRedundantsolving)
         diag_A = A.diagonal();  // save diagonal entries so that augmentation can be later canceled
 
         // check for convergence
-        if (g_inf <= eps1) {
+        if (g_inf <= eps1 * xscale) {
             stop = 2;
             break;
         }
@@ -2313,29 +2316,67 @@ SolveStatus System::solve_DL(SubSystem* subsys, bool isRedundantsolving)
 
     double err;
     subsys->getParams(x);
-    subsys->calcResidual(fx, err);
-    subsys->calcJacobi(Jx);
+    // Characteristic size of the current configuration
+    const double rawscale = std::max(1.0, x.norm());
+    double xscale = relativeTolerances ? rawscale : 1.0;
+    // For large sketches, normalize Jacobian columns (per-variable scaling) and solve
+    // for y with x_i = y_i / colscale_i, so the trust region radius is measured in units
+    // relative to the problem size instead of absolute mm. Without this, the trust
+    // region starts at delta=0.1 and needs hundreds of iterations to cover large moves.
+    bool scaleCols = rawscale > 100.0;
+    Eigen::VectorXd colscale = Eigen::VectorXd::Ones(xsize);
+    auto scaleJacobian = [&](Eigen::MatrixXd& J) {
+        if (!scaleCols)
+            return;
+        for (int i = 0; i < J.cols(); ++i) {
+            double n = J.col(i).norm();
+            if (n > 0 && std::isfinite(n)) {
+                J.col(i) /= n;
+                colscale(i) = n;
+            }
+        }
+    };
 
-    g = Jx.transpose() * (-fx);
+    double g_inf, fx_inf, divergingLim, delta, alpha, nu;
+    int iter, stop = 0, reduce;
+    for (int phase = 0; phase < 2; ++phase) {
+        if (phase == 1) {
+            // polish phase: only after a successful scaled solve; restart from the
+            // found solution without variable scaling and with absolute tolerances,
+            // so the final residual meets the original (unscaled) precision criterion
+            if (stop != 1 || !scaleCols || isRedundantsolving)
+                break;
+            scaleCols = false;
+            xscale = 1.0;
+            colscale.setOnes();
+            subsys->setParams(x);
+            stop = 0;
+        }
+        subsys->calcResidual(fx, err);
+        subsys->calcJacobi(Jx);
+        scaleJacobian(Jx);
 
-    // get the infinity norm fx_inf and g_inf
-    double g_inf = g.lpNorm<Eigen::Infinity>();
-    double fx_inf = fx.lpNorm<Eigen::Infinity>();
+        g = Jx.transpose() * (-fx);
 
-    double divergingLim = 1e6 * err + 1e12;
+        // get the infinity norm fx_inf and g_inf
+        g_inf = g.lpNorm<Eigen::Infinity>();
+        fx_inf = fx.lpNorm<Eigen::Infinity>();
 
-    double delta = 0.1;
-    double alpha = 0.;
-    double nu = 2.;
-    int iter = 0, stop = 0, reduce = 0;
+        divergingLim = 1e6 * err + 1e12;
+
+        delta = 0.1;
+        alpha = 0.;
+        nu = 2.;
+        iter = 0;
+        reduce = 0;
     while (!stop) {
         // check if finished
-        if (fx_inf <= tolf) {
+        if (fx_inf <= tolf * xscale) {
             // Success
             stop = 1;
             break;
         }
-        else if (g_inf <= tolg) {
+        else if (g_inf <= tolg * xscale) {
             stop = 2;
             break;
         }
@@ -2407,12 +2448,13 @@ SolveStatus System::solve_DL(SubSystem* subsys, bool isRedundantsolving)
             h_dl = h_sd + beta * b;
         }
 
-        // get the new values
+        // get the new values (h_dl is in scaled units, convert back to original)
         double err_new;
-        x_new = x + h_dl;
+        x_new = x + h_dl.cwiseQuotient(colscale);
         subsys->setParams(x_new);
         subsys->calcResidual(fx_new, err_new);
         subsys->calcJacobi(Jx_new);
+        scaleJacobian(Jx_new);
 
         // calculate the linear model and the update ratio
         double dL = err - 0.5 * (fx + Jx * h_dl).squaredNorm();
@@ -2464,6 +2506,7 @@ SolveStatus System::solve_DL(SubSystem* subsys, bool isRedundantsolving)
         // count this iteration and start again
         iter++;
     }
+    }  // phase loop (phase 1 = unscaled polish)
 
     subsys->revertParams();
 

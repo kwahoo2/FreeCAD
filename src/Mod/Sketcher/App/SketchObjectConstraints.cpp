@@ -209,10 +209,50 @@ SketchSolveStatus SketchObject::setDatum(int ConstrId, double Datum)
 
     this->Constraints.setValues(std::move(newVals));
 
-    const auto status = solve();
+    auto status = solve();
 
-    if (status != SketchSolveStatus::Success)
+    if (status == SketchSolveStatus::SolverError) {
+        // A large datum change can fail to converge in a single solve: the solver's
+        // trust region needs many iterations to cover the distance. Retry with
+        // continuation, approaching the target value in intermediate steps.
+        double delta = Datum - oldDatum;
+        if (type == Angle) {  // take the short way around for angles
+            constexpr double pi = 3.14159265358979323846;
+            while (delta > pi)
+                delta -= 2 * pi;
+            while (delta < -pi)
+                delta += 2 * pi;
+        }
+        // adaptive continuation: grow the step on success, shrink it on failure
+        double pos = 0.0;   // fraction of delta already solved
+        double inc = 1.0 / 16.0;
+        int attempts = 0;
+        bool converged = false;
+        while (pos < 1.0 && attempts < 200) {
+            ++attempts;
+            double next = pos + inc;
+            if (next > 1.0)
+                next = 1.0;
+            this->Constraints.getValues()[ConstrId]->setValue(oldDatum + delta * next);
+            if (solve() == SketchSolveStatus::Success) {
+                pos = next;
+                converged = (pos >= 1.0);
+                inc = std::min(inc * 2.0, 1.0 / 8.0);
+            }
+            else {
+                inc /= 4.0;
+                if (inc < 1e-4)
+                    break;
+            }
+        }
+        if (converged)
+            status = SketchSolveStatus::Success;
+    }
+
+    if (status != SketchSolveStatus::Success) {
         this->Constraints.getValues()[ConstrId]->setValue(oldDatum);// newVals is a shell now
+        solve();  // restore the geometry to the last good state
+    }
 
     return status;
 }
