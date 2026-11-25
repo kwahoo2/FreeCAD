@@ -483,6 +483,7 @@ System::System()
     , maxIterRedundant(100)
     , sketchSizeMultiplier(false)
     , sketchSizeMultiplierRedundant(false)
+    , relativeTolerances(true)
     , convergence(1e-10)
     , convergenceRedundant(1e-10)
     , qrAlgorithm(EigenSparseQR)
@@ -1980,6 +1981,7 @@ SolveStatus System::solve_BFGS(SubSystem* subsys, bool isRedundantsolving)
 
     // Initial unknowns vector and initial gradient vector
     subsys->getParams(x);
+    const double xscale = relativeTolerances ? std::max(1.0, x.norm()) : 1.0;
     subsys->calcGrad(grad);
 
     // Initial search direction opposed to gradient (steepest-descent)
@@ -2012,7 +2014,7 @@ SolveStatus System::solve_BFGS(SubSystem* subsys, bool isRedundantsolving)
 
     for (int iter = 1; iter < maxIterNumber; ++iter) {
         h_norm = h.norm();
-        if (h_norm <= convCriterion || err <= smallF) {
+        if (h_norm <= convCriterion * (xscale + convCriterion) || err <= smallF) {
             if (debugMode == IterationLevel) {
                 std::stringstream stream;
                 stream << "BFGS Converged!!: "
@@ -2077,7 +2079,7 @@ SolveStatus System::solve_BFGS(SubSystem* subsys, bool isRedundantsolving)
     if (err <= smallF) {
         return SolveStatus::Success;
     }
-    if (h.norm() <= convCriterion) {
+    if (h.norm() <= convCriterion * (xscale + convCriterion)) {
         return SolveStatus::Converged;
     }
     return SolveStatus::Failed;
@@ -2105,6 +2107,7 @@ SolveStatus System::solve_LM(SubSystem* subsys, bool isRedundantsolving)
     subsys->redirectParams();
 
     subsys->getParams(x);
+    const double xscale = relativeTolerances ? std::max(1.0, x.norm()) : 1.0;
     subsys->calcResidual(e);
     e *= -1;
 
@@ -2138,7 +2141,7 @@ SolveStatus System::solve_LM(SubSystem* subsys, bool isRedundantsolving)
     for (iter = 0; iter < maxIterNumber && !stop; ++iter) {
         // check error
         double err = e.squaredNorm();
-        if (err <= eps * eps) {
+        if (err <= eps * eps * xscale * xscale) {
             // error is small, Success
             stop = 1;
             break;
@@ -2160,7 +2163,7 @@ SolveStatus System::solve_LM(SubSystem* subsys, bool isRedundantsolving)
         diag_A = A.diagonal();  // save diagonal entries so that augmentation can be later canceled
 
         // check for convergence
-        if (g_inf <= eps1) {
+        if (g_inf <= eps1 * xscale) {
             stop = 2;
             break;
         }
@@ -2313,8 +2316,29 @@ SolveStatus System::solve_DL(SubSystem* subsys, bool isRedundantsolving)
 
     double err;
     subsys->getParams(x);
+    // Characteristic size of the current configuration
+    const double rawscale = std::max(1.0, x.norm());
+    const double xscale = relativeTolerances ? rawscale : 1.0;
+    // For large sketches, normalize Jacobian columns (per-variable scaling) and solve
+    // for y with x_i = y_i / colscale_i, so the trust region radius is measured in units
+    // relative to the problem size instead of absolute mm. Without this, the trust
+    // region starts at delta=0.1 and needs hundreds of iterations to cover large moves.
+    const bool scaleCols = rawscale > 100.0;
+    Eigen::VectorXd colscale = Eigen::VectorXd::Ones(xsize);
+    auto scaleJacobian = [&](Eigen::MatrixXd& J) {
+        if (!scaleCols)
+            return;
+        for (int i = 0; i < J.cols(); ++i) {
+            double n = J.col(i).norm();
+            if (n > 0 && std::isfinite(n)) {
+                J.col(i) /= n;
+                colscale(i) = n;
+            }
+        }
+    };
     subsys->calcResidual(fx, err);
     subsys->calcJacobi(Jx);
+    scaleJacobian(Jx);
 
     g = Jx.transpose() * (-fx);
 
@@ -2330,12 +2354,12 @@ SolveStatus System::solve_DL(SubSystem* subsys, bool isRedundantsolving)
     int iter = 0, stop = 0, reduce = 0;
     while (!stop) {
         // check if finished
-        if (fx_inf <= tolf) {
+        if (fx_inf <= tolf * xscale) {
             // Success
             stop = 1;
             break;
         }
-        else if (g_inf <= tolg) {
+        else if (g_inf <= tolg * xscale) {
             stop = 2;
             break;
         }
@@ -2407,12 +2431,13 @@ SolveStatus System::solve_DL(SubSystem* subsys, bool isRedundantsolving)
             h_dl = h_sd + beta * b;
         }
 
-        // get the new values
+        // get the new values (h_dl is in scaled units, convert back to original)
         double err_new;
-        x_new = x + h_dl;
+        x_new = x + h_dl.cwiseQuotient(colscale);
         subsys->setParams(x_new);
         subsys->calcResidual(fx_new, err_new);
         subsys->calcJacobi(Jx_new);
+        scaleJacobian(Jx_new);
 
         // calculate the linear model and the update ratio
         double dL = err - 0.5 * (fx + Jx * h_dl).squaredNorm();

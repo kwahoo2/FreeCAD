@@ -235,6 +235,7 @@ public:
     bool sketchSizeMultiplier;  // if true note that the total number of iterations allowed is
                                 // MaxIterations *xLength
     bool sketchSizeMultiplierRedundant;
+    bool relativeTolerances;  // if true, convergence checks are scaled by ||x||
     double convergence;
     double convergenceRedundant;
     QRAlgorithm qrAlgorithm;

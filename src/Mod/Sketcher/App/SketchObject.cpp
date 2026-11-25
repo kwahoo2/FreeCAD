@@ -339,6 +339,9 @@ App::DocumentObjectExecReturn* SketchObject::execute()
 
     try {
         solvedSketch.defaultSolver = getDefaultSolver();
+        auto solverPrefs = App::GetApplication().GetParameterGroupByPath(
+            "User parameter:BaseApp/Preferences/Mod/Sketcher/SolverAdvanced");
+        solvedSketch.setRelativeTolerances(solverPrefs->GetBool("RelativeTolerances", true));
     }
     catch (const Base::Exception& e) {
         return new App::DocumentObjectExecReturn(e.what(), this);

@@ -699,6 +699,10 @@ public:
     {
         GCSsys.autoChooseAlgorithm = val;
     }
+    inline void setRelativeTolerances(bool val)
+    {
+        GCSsys.relativeTolerances = val;
+    }
     inline void setMaxIter(int maxiter)
     {
         GCSsys.maxIter = maxiter;
