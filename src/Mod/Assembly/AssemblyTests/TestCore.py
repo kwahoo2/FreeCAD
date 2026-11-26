@@ -21,6 +21,7 @@
 
 import FreeCAD as App
 import Part
+import math
 import os
 import tempfile
 import unittest
@@ -340,6 +341,81 @@ class TestCore(AssemblyTestBase):
         joint.Proxy.setJointConnectors(joint, refs)
 
         self.assertTrue(box.Placement.isSame(box2.Placement, 1e-6), "'{}'".format(operation))
+
+    def test_double_cylindrical_joint_no_flip(self):
+        """Two cylindrical joints between the same parts with parallel axes are
+        redundant and can make the solver flip the part while dragging (issue
+        #16055). The pair must be reduced to a single joint in the solver model
+        (a slider for parallel offset axes, one cylindrical for coincident
+        axes), and translation along the axis must stay free."""
+        operation = "Double cylindrical joint does not flip"
+        _msg("  Test '{}'".format(operation))
+
+        def make_double_cylinder_part(name, x1, x2):
+            cyl1 = self.doc.addObject("Part::Cylinder", name + "Cyl1")
+            cyl1.Radius = 5
+            cyl1.Height = 40
+            cyl1.Placement.Base = App.Vector(x1, 0, 0)
+            cyl2 = self.doc.addObject("Part::Cylinder", name + "Cyl2")
+            cyl2.Radius = 5
+            cyl2.Height = 40
+            cyl2.Placement.Base = App.Vector(x2, 0, 0)
+            comp = self.assembly.newObject("Part::Compound", name)
+            comp.Links = [cyl1, cyl2]
+            self.doc.recompute()
+            # find the lateral (cylindrical) faces and their x position
+            faces = {}
+            for i in range(1, len(comp.Shape.Faces) + 1):
+                face = comp.Shape.getElement("Face%d" % i)
+                if face.Surface.TypeId == "Part::GeomCylinder":
+                    faces[round(face.CenterOfMass.x, 3)] = "Face%d" % i
+            return comp, faces
+
+        base, baseFaces = make_double_cylinder_part("Base", -25, 25)
+        rod, rodFaces = make_double_cylinder_part("Rod", -25, 25)
+        rod.Placement.Base = App.Vector(0, 0, 10)
+        self.doc.recompute()
+
+        ground = self.jointgroup.newObject("App::FeaturePython", "GroundedJoint")
+        JointObject.GroundedJoint(ground, base)
+
+        cylIdx = JointObject.JointTypes.index("Cylindrical")
+        for i, x in enumerate((-25, 25)):
+            joint = self.jointgroup.newObject("App::FeaturePython", "Cyl%d" % i)
+            JointObject.Joint(joint, cylIdx)
+            refs = [
+                [rod, [rodFaces[x]]],
+                [base, [baseFaces[x]]],
+            ]
+            joint.Proxy.setJointConnectors(joint, refs)
+        self.doc.recompute()
+
+        status = self.assembly.solve(True)
+        self.assertEqual(status, 0, "'{}' solve failed".format(operation))
+
+        # The redundant pair must be reduced to a single joint in the solver
+        # model (solved as one slider when the axes are parallel but offset, or
+        # as one cylindrical joint when they are coincident) instead of two
+        # cylindrical joints whose constraints the solver would have to remove.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fileName = os.path.join(temp_dir, "doubleCyl.asmt")
+            self.assembly.exportAsASMT(fileName)
+            with open(fileName) as asmt:
+                content = asmt.read()
+        self.assertNotIn("Cyl1", content,
+                         "'{}' solver model still contains the redundant joint".format(operation))
+        self.assertIn("Cyl0", content,
+                      "'{}' solver model lost the primary joint".format(operation))
+
+        # translation along the rail axis must stay free
+        plc = rod.Placement
+        plc.Base = plc.Base + App.Vector(0, 0, 8)
+        rod.Placement = plc
+        self.doc.recompute()
+        status = self.assembly.solve(True)
+        self.assertEqual(status, 0, "'{}' solve failed".format(operation))
+        self.assertAlmostEqual(rod.Placement.Base.z, 18, places=3,
+                               msg="'{}' lost rail translation".format(operation))
 
     def test_rack_pinion_with_slider_offset(self):
         """Rack and pinion joint whose rack slider has a yaw offset, see

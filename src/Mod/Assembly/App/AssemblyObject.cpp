@@ -23,6 +23,8 @@
 #include <algorithm>
 #include <cmath>
 #include <algorithm>
+#include <map>
+#include <set>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -138,6 +140,19 @@ bool axesAreCoaxial(const Base::Placement& plc1, const Base::Placement& plc2)
 
     const Base::Vector3d delta = plc2.getPosition() - plc1.getPosition();
     return delta.Cross(axis1).Length() <= Precision::Confusion();
+}
+
+bool axesAreParallel(const Base::Placement& plc1, const Base::Placement& plc2)
+{
+    Base::Vector3d axis1 = plc1.getRotation().multVec(Base::Vector3d::UnitZ);
+    Base::Vector3d axis2 = plc2.getRotation().multVec(Base::Vector3d::UnitZ);
+    if (axis1.Length() <= Precision::Confusion() || axis2.Length() <= Precision::Confusion()) {
+        return false;
+    }
+    axis1.Normalize();
+    axis2.Normalize();
+    // Tolerate slight divergence of nominally parallel axes (issue #16055).
+    return 1.0 - std::abs(axis1 * axis2) <= 1.0e-6;
 }
 
 bool gearJointNeedsCarrierMarker(App::DocumentObject* joint)
@@ -370,6 +385,14 @@ void AssemblyObject::updateSolveStatus()
 {
     lastRedundantJoints.clear();
     lastHasRedundancies = false;
+
+    // Joints dropped by the redundant-pair conversion (issue #16055) are
+    // reported as redundant so the UI can mark them.
+    for (auto* joint : lastSkippedRedundantJoints) {
+        if (joint) {
+            lastRedundantJoints.push_back(joint->getNameInDocument());
+        }
+    }
 
     int numberOfSolverBodies = numberOfComponents();
     if (!objectPartMap.empty()) {
@@ -1774,14 +1797,111 @@ bool AssemblyObject::isPartConnected(App::DocumentObject* obj)
     return false;
 }
 
+AssemblyObject::EffectiveJointTypes AssemblyObject::computeEffectiveJointTypes(
+    const std::vector<App::DocumentObject*>& joints
+)
+{
+    // Several cylindrical joints connecting the same pair of parts with parallel
+    // axes are redundant: their 8 constraints have rank 5, and a slight
+    // divergence of the axes makes the solver remove the wrong constraints,
+    // which can flip the parts while dragging (issue #16055). Kinematically
+    // such a group is equivalent to a single slider joint along the common axis
+    // (or to a single cylindrical joint if the axes are coincident), so the
+    // solver uses only that. This is transparent to the user: the joints in
+    // the document are left untouched.
+    EffectiveJointTypes result;
+    auto& effectiveTypes = result.typeOverride;
+    auto& skipped = result.skipped;
+    std::map<std::pair<App::DocumentObject*, App::DocumentObject*>, std::vector<App::DocumentObject*>>
+        cylindricalGroups;
+    for (auto* joint : joints) {
+        if (!joint || getJointType(joint) != JointType::Cylindrical || !getJointActivated(joint)) {
+            continue;
+        }
+        auto* obj1 = getLinkedObjFromRef(joint, "Reference1");
+        auto* obj2 = getLinkedObjFromRef(joint, "Reference2");
+        if (!obj1 || !obj2 || obj1 == obj2) {
+            continue;
+        }
+        cylindricalGroups[std::minmax(obj1, obj2)].push_back(joint);
+    }
+    for (auto& [partPair, group] : cylindricalGroups) {
+        if (group.size() < 2) {
+            continue;
+        }
+        std::vector<Base::Placement> jcsPlcs;
+        for (auto* j : group) {
+            jcsPlcs.push_back(getJointSideGlobalPlacement(j, "Reference1", "Placement1"));
+        }
+        bool allParallel = true;
+        bool allCoaxial = true;
+        for (size_t i = 1; i < jcsPlcs.size(); ++i) {
+            if (!axesAreParallel(jcsPlcs[0], jcsPlcs[i])) {
+                allParallel = false;
+            }
+            if (!axesAreCoaxial(jcsPlcs[0], jcsPlcs[i])) {
+                allCoaxial = false;
+            }
+        }
+        if (!allParallel) {
+            continue;
+        }
+        if (allCoaxial) {
+            // Coaxial cylinders: one cylindrical joint is enough.
+            for (size_t i = 1; i < group.size(); ++i) {
+                skipped.insert(group[i]);
+            }
+        }
+        else {
+            // Parallel but offset cylinders: equivalent to one slider joint.
+            // All joints of the group report the slider type (e.g. for the GUI
+            // drag mode); only the first one is actually built in the solver.
+            for (auto* j : group) {
+                effectiveTypes[j] = JointType::Slider;
+            }
+            for (size_t i = 1; i < group.size(); ++i) {
+                skipped.insert(group[i]);
+            }
+        }
+    }
+    return result;
+}
+
+JointType AssemblyObject::getEffectiveJointType(App::DocumentObject* joint)
+{
+    if (!joint) {
+        return JointType::Fixed;
+    }
+    JointType type = getJointType(joint);
+    if (type != JointType::Cylindrical) {
+        return type;
+    }
+    auto effective = computeEffectiveJointTypes(getJoints());
+    auto it = effective.typeOverride.find(joint);
+    if (it != effective.typeOverride.end()) {
+        return it->second;
+    }
+    return type;
+}
+
 void AssemblyObject::jointParts(std::vector<App::DocumentObject*> joints)
 {
+    auto effective = computeEffectiveJointTypes(joints);
+    lastSkippedRedundantJoints = effective.skipped;
+
     for (auto* joint : joints) {
-        if (!joint) {
+        if (!joint || effective.skipped.count(joint)) {
             continue;
         }
 
-        std::vector<std::shared_ptr<MbD::ASMTJoint>> mbdJoints = makeMbdJoint(joint);
+        std::vector<std::shared_ptr<MbD::ASMTJoint>> mbdJoints;
+        auto it = effective.typeOverride.find(joint);
+        if (it != effective.typeOverride.end()) {
+            mbdJoints = makeMbdJoint(joint, it->second);
+        }
+        else {
+            mbdJoints = makeMbdJoint(joint);
+        }
         for (auto& mbdJoint : mbdJoints) {
             mbdAssembly->addJoint(mbdJoint);
         }
@@ -2054,7 +2174,17 @@ std::vector<std::shared_ptr<MbD::ASMTJoint>> AssemblyObject::makeMbdJoint(App::D
         return {};
     }
 
-    JointType jointType = getJointType(joint);
+    return makeMbdJoint(joint, getJointType(joint));
+}
+
+std::vector<std::shared_ptr<MbD::ASMTJoint>> AssemblyObject::makeMbdJoint(
+    App::DocumentObject* joint,
+    JointType jointType
+)
+{
+    if (!joint) {
+        return {};
+    }
 
     std::shared_ptr<ASMTJoint> mbdJoint = makeMbdJointOfType(joint, jointType);
     if (!mbdJoint || !isMbDJointValid(joint)) {

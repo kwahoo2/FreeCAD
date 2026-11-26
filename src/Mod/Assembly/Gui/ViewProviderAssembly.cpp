@@ -1013,8 +1013,12 @@ ViewProviderAssembly::DragMode ViewProviderAssembly::findDragMode()
                 docsToMove.emplace_back(upPart, pPlc->getValue(), selRoot, subs[0]);
             }
 
-            jointType = getJointType(movingJoint);
         }
+
+        // A cylindrical joint that is part of a redundant group of parallel
+        // cylindrical joints between the same parts is solved (and dragged)
+        // as a slider joint, see issue #16055.
+        jointType = assemblyPart->getEffectiveJointType(movingJoint);
 
         const char* plcPropName = (pName == "Reference1") ? "Placement1" : "Placement2";
 

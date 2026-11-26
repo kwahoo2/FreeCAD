@@ -24,6 +24,8 @@
 
 #include <boost/signals2.hpp>
 #include <unordered_map>
+#include <map>
+#include <set>
 #include <vector>
 
 #include <Mod/Assembly/AssemblyGlobal.h>
@@ -137,6 +139,10 @@ public:
     MbDPartData getMbDData(App::DocumentObject* part);
     std::shared_ptr<MbD::ASMTMarker> makeMbdMarker(std::string& name, Base::Placement& plc);
     std::vector<std::shared_ptr<MbD::ASMTJoint>> makeMbdJoint(App::DocumentObject* joint);
+    std::vector<std::shared_ptr<MbD::ASMTJoint>> makeMbdJoint(
+        App::DocumentObject* joint,
+        JointType jointType
+    );
     std::shared_ptr<MbD::ASMTJoint> makeMbdJointOfType(App::DocumentObject* joint, JointType jointType);
     std::shared_ptr<MbD::ASMTJoint> makeMbdJointDistance(App::DocumentObject* joint);
     std::string handleOneSideOfJoint(
@@ -153,6 +159,17 @@ public:
     int slidingPartIndex(App::DocumentObject* joint);
 
     void jointParts(std::vector<App::DocumentObject*> joints);
+
+    // Redundant cylindrical joints between the same parts are solved as a
+    // single slider (or cylindrical) joint, see issue #16055.
+    struct EffectiveJointTypes
+    {
+        std::map<App::DocumentObject*, JointType> typeOverride;
+        std::set<App::DocumentObject*> skipped;
+    };
+    EffectiveJointTypes computeEffectiveJointTypes(const std::vector<App::DocumentObject*>& joints);
+    // Joint type as used by the solver/dragging, accounting for the conversion.
+    JointType getEffectiveJointType(App::DocumentObject* joint);
     JointGroup* getJointGroup() const;
     ViewGroup* getExplodedViewGroup() const;
     template<typename T>
@@ -292,6 +309,8 @@ private:
     int lastSolverStatus;
 
     std::vector<std::string> lastRedundantJoints;
+    // Joints dropped from the solver because of the redundant-pair conversion.
+    std::set<App::DocumentObject*> lastSkippedRedundantJoints;
     std::vector<std::string> lastConflictingJoints;
     std::vector<std::string> lastPartialRedundantJoints;
     std::vector<std::string> lastMalformedJoints;
