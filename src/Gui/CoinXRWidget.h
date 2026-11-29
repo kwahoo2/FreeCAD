@@ -98,6 +98,8 @@
 #include <QApplication>
 #include <QString>
 #include <QOpenGLWidget>
+#include <QOpenGLContext>
+#include <QOffscreenSurface>
 #include <QTimer>
 #include <QElapsedTimer>
 #include <QDebug>
@@ -171,6 +173,19 @@ class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
         GLuint id{ 0 };
         GLuint depthBuffer{ 0 };
     } fbo;
+    // Offscreen rendering (same approach as freecad-xr-workbench): all XR rendering happens
+    // in a dedicated QOpenGLContext on a QOffscreenSurface, shared with the preview widget's
+    // context. The render loop is driven by a QTimer, so the XR frame rate is not limited by
+    // the preview window's vsync. MSAA is done in a multisampled intermediate framebuffer,
+    // resolved into the swapchain image.
+    QOpenGLContext* xrContext = nullptr;
+    QOffscreenSurface* offsSurface = nullptr;
+    QTimer* xrTimer = nullptr;
+    GLuint fboMsaa{ 0 };        // multisampled color+depth render target
+    GLuint rboColorMsaa{ 0 };
+    GLuint rboDepthStencilMsaa{ 0 };
+    GLuint mirrorTexture{ 0 };  // single-sample copy of the XR image for the preview widget
+    int msaaSamples = 8;
     xr::Instance instance;
     xr::SystemId systemId;
     xr::Session session;
@@ -213,6 +228,10 @@ class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
     void prepareXrCompositionLayers();
     void prepareControls();
     void prepareScene();
+    void createXrFramebuffers();
+    void renderXrFrame();
+    void makeXrCurrent();   // offscreen XR context if available, else the widget context
+    void doneXrCurrent();
     bool startXrFrame();
     void endXrFrame();
     void pollXrEvents();
