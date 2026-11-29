@@ -901,6 +901,7 @@ SET(View3D_CPP_SRCS
     CoinOpenVRWidget.cpp
     CoinXRWidget.cpp
     XRInteraction.cpp
+    VRSessionPy.cpp
     View3DPy.cpp
     View3DViewerPy.cpp
     NaviCube.cpp
@@ -926,6 +927,7 @@ SET(View3D_SRCS
     CoinOpenVRWidget.h
     CoinXRWidget.h
     XRInteraction.h
+    VRSessionPy.h
     View3DViewerPy.h
     NaviCube.h
 )

@@ -108,7 +108,11 @@
 #include <QKeyEvent>
 #include <iostream>
 #include <algorithm>
+#include <map>
+#include <mutex>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 #include <Inventor/SoDB.h>
 #include <Inventor/SoInput.h>
 #include <Inventor/SoSceneManager.h>
@@ -192,6 +196,7 @@ class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
     xr::FrameState frameState;
     xr::ActionSet actionSet;
     xr::Action poseAction, xLeverAction, yLeverAction, grabAction;
+    xr::Action squeezeAction, aButton, bButton, menuButton; // generic extras, see vrBoundActions
     xr::Path handPaths[hands]; //avoid duplication af actions for both hands
     xr::Space handSpaces[hands];
     std::vector<xr::View> eyeViewStates;
@@ -240,6 +245,12 @@ class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
     void onSessionStateChanged(const xr::EventDataSessionStateChanged& sessionStateChangedEvent);
 
     void updateXrGui();
+    void vrFillHeadSnapshot();
+    void vrFillControllerSnapshot(uint32_t i, const SbVec3f& pos, const SbRotation& rot,
+                                  bool poseActive);
+    void vrFillActionMaps(uint32_t i,
+                          const std::map<std::string, float>& analog,
+                          const std::map<std::string, bool>& digital);
     //XRInteraction
     XRInteraction *mXRi;
 
@@ -250,6 +261,49 @@ public:
     void setBase(const SbVec3f &pos){basePosition=pos;}
     void setBackgroundColor(const SbColor &Col);
     void quitRendering();
+
+    // Snapshot of the VR input state, refreshed every rendered frame by updateXrViews() /
+    // updateXrControls() and readable from Python through the Gui.VR binding (VRSessionPy).
+    // Names deliberately avoid "xr" so they do not clash with the pyopenxr module in Python.
+    struct VRControllerSnapshot {
+        SbVec3f position;
+        SbRotation orientation;
+        bool poseActive = false;
+        // Generic, name-keyed action state (future-proof: new buttons/axes only need a new
+        // entry in vrBoundActions + a suggested binding, no Python API change).
+        std::map<std::string, float> analogActions;  // e.g. "trigger", "squeeze", "stick_x"
+        std::map<std::string, bool> digitalActions;  // e.g. "a", "b", "menu"
+    };
+    // One entry per OpenXR action bound in prepareControls(); filled generically each frame.
+    struct VRBoundAction {
+        std::string name;
+        xr::Action action;
+        bool isFloat;
+    };
+    std::vector<VRBoundAction> vrBoundActions;
+    struct VRSnapshot {
+        SbVec3f headPosition;
+        SbRotation headOrientation;
+        float fovLeft = 0.0f, fovRight = 0.0f, fovTop = 0.0f, fovBottom = 0.0f;
+        VRControllerSnapshot controllers[2];
+    };
+    bool vrGetSnapshot(VRSnapshot& out);
+    std::vector<std::pair<std::string, int>> vrPollEvents();
+    void vrQueueEvents(const std::vector<std::pair<std::string, int>>& events); // for Gui.VR.simulateEvent
+    void vrSetWorldTransform(const SbVec3f& translation, const SbRotation& rotation);
+    void vrGetWorldTransform(SbVec3f& translation, SbRotation& rotation);
+    // set when a Python event handler stole the trigger edge for that hand; the internal
+    // C++ logic checks them (updateXrGui): stolen press suppresses the picking ray,
+    // stolen release suppresses the teleport
+    bool vrTriggerPressStolen[hands] = { false, false };
+    bool vrTriggerReleaseStolen[hands] = { false, false };
+    void vrNoteStolenEdges(const std::vector<std::pair<std::string, int>>& all,
+                           const std::vector<std::pair<std::string, int>>& unconsumed);
+
+protected:
+    std::mutex vrMutex;
+    VRSnapshot vrSnapshot;
+    std::vector<std::pair<std::string, int>> vrEvents; // (event name, hand index) edge events
 
     SbVec3f    basePosition;
     SbRotation baseOrientation;

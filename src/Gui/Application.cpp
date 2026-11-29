@@ -70,6 +70,7 @@
 
 #include "Application.h"
 #include "ApplicationPy.h"
+#include "VRSessionPy.h"
 #include "AxisOriginPy.h"
 #include "BitmapFactory.h"
 #include "Command.h"
@@ -641,6 +642,13 @@ Application::Application(bool GUIenabled)
         Py::Module(module).setAttr(std::string("Control"),
                                    Py::Object(Gui::TaskView::ControlPy::getInstance(), true));
         Gui::TaskView::TaskDialogPy::init_type();
+
+#if BUILD_OPENXR
+        // VR (OpenXR) input state singleton, consumed by the Python side in Mod/VR
+        VRSessionPy::init_type();
+        Py::Module(module).setAttr(std::string("VR"),
+                                   Py::Object(VRSessionPy::getInstance(), true));
+#endif
 
         registerUserInputEnumInPython(module);
         Base::PyRegisterEnum<SoFCPlacementIndicatorKit::Part>(module, "PlacementIndicatorParts", {

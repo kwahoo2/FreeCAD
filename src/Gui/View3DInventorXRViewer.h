@@ -49,6 +49,10 @@ protected:
     void keyPressEvent(QKeyEvent *);
 };
 
+// Returns the currently running XR viewer window (nullptr when VR mode is off).
+// Used by the Gui.VR Python binding (VRSessionPy) to expose the input state.
+View3DInventorXRViewer* vrActiveViewer();
+
 } //namespace Gui
 
 #endif //BUILD_OPENXR
