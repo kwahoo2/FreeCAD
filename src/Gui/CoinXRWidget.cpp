@@ -73,9 +73,14 @@ CoinXRWidget::CoinXRWidget() : QOpenGLWidget()
     format.setBlueBufferSize(8);
     format.setDepthBufferSize(24);
     format.setStencilBufferSize(8);
-    format.setAlphaBufferSize(8);
+    // No alpha channel on the preview window: the blit below copies the swapchain's alpha
+    // (Coin clears with alpha 0), which made the preview window semi-transparent on Wayland.
+    format.setAlphaBufferSize(0);
     format.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
-    format.setSamples(8); //MSAA
+    // NB: no MSAA on this widget. The preview is produced by glBlitFramebuffer from the XR
+    // swapchain FBO into the widget's framebuffer, and blitting into a multisampled
+    // framebuffer fails with GL_INVALID_OPERATION (preview stayed black). The XR swapchain
+    // carries its own sample count; the flat preview does not need MSAA.
     // Set the format on this widget only. Calling QSurfaceFormat::setDefaultFormat() here would
     // change the global default after the shared context already exists, breaking GL context
     // sharing (Coin: "Error when setting up the GL context") for this and the main 3D view.
@@ -250,6 +255,13 @@ void CoinXRWidget::paintGL()
 
             // fast blit from the fbo to the window surface
             glDisable(GL_SCISSOR_TEST);
+            // Force alpha to 1 (alpha-only clear, RGB untouched): Coin clears the scene with
+            // alpha 0 (SoSceneManager::setBackgroundColor uses SbColor4f(color, 0)) and the
+            // blit copies alpha into the widget framebuffer.
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+            glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(oldfb));
             glBlitFramebuffer(
                         0, 0, static_cast<int>(m_nRenderWidth), static_cast<int>(m_nRenderHeight),
