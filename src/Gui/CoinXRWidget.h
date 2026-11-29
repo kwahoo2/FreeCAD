@@ -46,9 +46,33 @@
 #define XR_USE_PLATFORM_ANDROID
 #elif defined(__linux__)
 #define XR_USE_PLATFORM_XLIB
+#define XR_USE_PLATFORM_EGL
 #include <X11/Xlib.h>
 #include <GL/glx.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
 #endif
+
+// X11/X.h macros (None, Success, Always, ...) clash with OpenXR enum enumerator names,
+// so they must be undefined before including the OpenXR-Hpp headers.
+#undef Bool
+#undef CursorShape
+#undef Expose
+#undef KeyPress
+#undef KeyRelease
+#undef FocusIn
+#undef FocusOut
+#undef FontChange
+#undef None
+#undef Status
+#undef Unsorted
+#undef True
+#undef False
+#undef Complex
+#undef Success
+#undef Always
+#undef Above
+#undef Below
 
 #include <3rdParty/openxr/openxr.hpp>
 
@@ -66,6 +90,10 @@
 #undef True
 #undef False
 #undef Complex
+#undef Success
+#undef Always
+#undef Above
+#undef Below
 
 #include <QApplication>
 #include <QString>
@@ -100,12 +128,13 @@
 class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
 {
 #if defined XR_USE_PLATFORM_XLIB
-    Display* xDisplay;
-    GLXContext glxContext;
-    GLXDrawable glxDrawable;
+    Display* xDisplay = nullptr;
+    GLXContext glxContext = nullptr;
+    GLXDrawable glxDrawable = 0;
 #endif
 
     SbViewportRegion vpReg;
+    bool xrSessionStarted = false;
     SoSceneManager *m_sceneManager;
     SoSeparator *rootScene[2];
     SoFrustumCamera *camera[2];

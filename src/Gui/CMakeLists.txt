@@ -271,6 +271,7 @@ IF(OpenXR_FOUND)
     )
     list(APPEND FreeCADGui_LIBS
         ${OPENXR_loader_LIBRARY}
+        EGL
     )
     find_package(X11 QUIET)
     if (X11_FOUND)
@@ -897,7 +898,6 @@ SET(View3D_CPP_SRCS
     View3DInventorViewer.cpp
     View3DSettings.cpp
     View3DInventorXRViewer.cpp
-    CoinRiftWidget.cpp
     CoinOpenVRWidget.cpp
     CoinXRWidget.cpp
     XRInteraction.cpp
@@ -920,11 +920,9 @@ SET(View3D_SRCS
     View3DInventorSelection.h
     View3DInventorViewer.h
     View3DPy.h
-    View3DInventorRiftViewer.h
     View3DInventorOpenVRViewer.h
     View3DSettings.h
     View3DInventorXRViewer.h
-    CoinRiftWidget.h
     CoinOpenVRWidget.h
     CoinXRWidget.h
     XRInteraction.h

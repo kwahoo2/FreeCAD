@@ -534,6 +534,9 @@ public:
      */
     SbBox3f getBoundingBox() const;
 
+    /// Breaks out a VR window for an Oculus Rift headset
+    void viewVR();
+
     /// Breaks out a VR window for an OpenVr headset
     void viewOpenVR(void);
 

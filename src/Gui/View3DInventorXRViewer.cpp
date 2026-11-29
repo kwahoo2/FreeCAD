@@ -28,6 +28,7 @@
 #include <Base/Console.h>
 #include "View3DInventorXRViewer.h"
 #include <App/Application.h>
+#include <QApplication>
 #include <cmath>
 
 using namespace Gui;
@@ -121,6 +122,8 @@ View3DInventorXRViewer* xrStart(void)
 
     window = new View3DInventorXRViewer;
     window->show();
+    // process events so the widget gets its GL context and initializeGL() runs the XR session setup
+    QApplication::processEvents();
 
     return window;
 
