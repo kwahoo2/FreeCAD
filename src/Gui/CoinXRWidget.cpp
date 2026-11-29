@@ -34,9 +34,11 @@
 
 #include "PreCompiled.h"
 #include "CoinXRWidget.h"
+#include "VRSessionPy.h"
 
 #include "Base/Exception.h"
 #include <Base/Console.h>
+#include <Base/Interpreter.h>
 #include <QGuiApplication>
 #include <QOpenGLContext>
 
@@ -717,6 +719,36 @@ void CoinXRWidget::prepareControls()
     strcpy(actionInfo.localizedActionName, "Grab Object with Trigger Button");
     grabAction = actionSet.createAction(actionInfo);
 
+    // Additional generic actions. They are exposed to Python by name through
+    // Gui.VR.controllerState()["actions"] (see vrBoundActions below), so new buttons
+    // only need an entry here plus a suggested binding -- no Python API change.
+    actionInfo.actionType = xr::ActionType::FloatInput;
+    strcpy(actionInfo.actionName, "squeeze");
+    strcpy(actionInfo.localizedActionName, "Squeeze/grip value");
+    squeezeAction = actionSet.createAction(actionInfo);
+
+    actionInfo.actionType = xr::ActionType::BooleanInput;
+    strcpy(actionInfo.actionName, "a");
+    strcpy(actionInfo.localizedActionName, "A button");
+    aButton = actionSet.createAction(actionInfo);
+
+    strcpy(actionInfo.actionName, "b");
+    strcpy(actionInfo.localizedActionName, "B button");
+    bButton = actionSet.createAction(actionInfo);
+
+    strcpy(actionInfo.actionName, "menu");
+    strcpy(actionInfo.localizedActionName, "Menu/system button");
+    menuButton = actionSet.createAction(actionInfo);
+
+    // registry of all bound actions, read generically into the VR snapshot each frame
+    vrBoundActions.clear();
+    vrBoundActions.push_back({"stick_x", xLeverAction, true});
+    vrBoundActions.push_back({"stick_y", yLeverAction, true});
+    vrBoundActions.push_back({"trigger", grabAction, true});
+    vrBoundActions.push_back({"squeeze", squeezeAction, true});
+    vrBoundActions.push_back({"a", aButton, false});
+    vrBoundActions.push_back({"b", bButton, false});
+    vrBoundActions.push_back({"menu", menuButton, false});
 
     xr::Path posePaths[hands];
     dispatch.xrStringToPath(instance, "/user/hand/left/input/aim/pose", posePaths[0].put());
@@ -741,6 +773,23 @@ void CoinXRWidget::prepareControls()
     xr::Path trackpadYPath[hands];
     dispatch.xrStringToPath(instance, "/user/hand/left/input/trackpad/y", trackpadYPath[0].put());
     dispatch.xrStringToPath(instance, "/user/hand/right/input/trackpad/y", trackpadYPath[1].put());
+
+    xr::Path squeezeValuePath[hands];
+    dispatch.xrStringToPath(instance, "/user/hand/left/input/squeeze/value", squeezeValuePath[0].put());
+    dispatch.xrStringToPath(instance, "/user/hand/right/input/squeeze/value", squeezeValuePath[1].put());
+
+    xr::Path aClickPath[hands];
+    dispatch.xrStringToPath(instance, "/user/hand/left/input/a/click", aClickPath[0].put());
+    dispatch.xrStringToPath(instance, "/user/hand/right/input/a/click", aClickPath[1].put());
+    xr::Path bClickPath[hands];
+    dispatch.xrStringToPath(instance, "/user/hand/left/input/b/click", bClickPath[0].put());
+    dispatch.xrStringToPath(instance, "/user/hand/right/input/b/click", bClickPath[1].put());
+    xr::Path menuClickPath[hands];
+    dispatch.xrStringToPath(instance, "/user/hand/left/input/menu/click", menuClickPath[0].put());
+    dispatch.xrStringToPath(instance, "/user/hand/right/input/menu/click", menuClickPath[1].put());
+    xr::Path systemClickPath[hands];
+    dispatch.xrStringToPath(instance, "/user/hand/left/input/system/click", systemClickPath[0].put());
+    dispatch.xrStringToPath(instance, "/user/hand/right/input/system/click", systemClickPath[1].put());
 
 
     xr::Path interactionProfilePath;
@@ -768,12 +817,34 @@ void CoinXRWidget::prepareControls()
             {grabAction,
                         triggerValuePath[0]},
             {grabAction,
-                        triggerValuePath[1]}
+                        triggerValuePath[1]},
+            {squeezeAction,
+                        squeezeValuePath[0]},
+            {squeezeAction,
+                        squeezeValuePath[1]},
+            {aButton,
+                        aClickPath[0]},
+            {aButton,
+                        aClickPath[1]},
+            {bButton,
+                        bClickPath[0]},
+            {bButton,
+                        bClickPath[1]},
+            {menuButton,
+                        systemClickPath[0]},
+            {menuButton,
+                        systemClickPath[1]}
         };
         suggestedBindings.suggestedBindings = bindings;
         suggestedBindings.interactionProfile = interactionProfilePath;
         suggestedBindings.countSuggestedBindings = sizeof(bindings) / sizeof(bindings[0]);
-        instance.suggestInteractionProfileBindings(suggestedBindings);
+        try {
+            instance.suggestInteractionProfileBindings(suggestedBindings);
+        } catch (const std::exception& e) {
+            // a runtime may not support every path of a profile (e.g. monado simulated);
+            // skip that profile instead of failing the whole session
+            Base::Console().warning("CoinXRWidget: skipping interaction profile bindings: {}\n", e.what());
+        }
     }
 
     {
@@ -794,12 +865,29 @@ void CoinXRWidget::prepareControls()
             {grabAction,
                         triggerValuePath[0]},
             {grabAction,
-                        triggerValuePath[1]}
+                        triggerValuePath[1]},
+            // Touch: A/B only on the right controller, menu only on the left one
+            {aButton,
+                        aClickPath[1]},
+            {bButton,
+                        bClickPath[1]},
+            {menuButton,
+                        menuClickPath[0]},
+            {squeezeAction,
+                        squeezeValuePath[0]},
+            {squeezeAction,
+                        squeezeValuePath[1]}
         };
         suggestedBindings.suggestedBindings = bindings;
         suggestedBindings.interactionProfile = interactionProfilePath;
         suggestedBindings.countSuggestedBindings = sizeof(bindings) / sizeof(bindings[0]);
-        instance.suggestInteractionProfileBindings(suggestedBindings);
+        try {
+            instance.suggestInteractionProfileBindings(suggestedBindings);
+        } catch (const std::exception& e) {
+            // a runtime may not support every path of a profile (e.g. monado simulated);
+            // skip that profile instead of failing the whole session
+            Base::Console().warning("CoinXRWidget: skipping interaction profile bindings: {}\n", e.what());
+        }
     }
 
     {
@@ -821,12 +909,26 @@ void CoinXRWidget::prepareControls()
             {grabAction,
                         triggerValuePath[0]},
             {grabAction,
-                        triggerValuePath[1]}
+                        triggerValuePath[1]},
+            {squeezeAction,
+                        squeezeValuePath[0]},
+            {squeezeAction,
+                        squeezeValuePath[1]},
+            {menuButton,
+                        menuClickPath[0]},
+            {menuButton,
+                        menuClickPath[1]}
         };
         suggestedBindings.suggestedBindings = bindings;
         suggestedBindings.interactionProfile = interactionProfilePath;
         suggestedBindings.countSuggestedBindings = sizeof(bindings) / sizeof(bindings[0]);
-        instance.suggestInteractionProfileBindings(suggestedBindings);
+        try {
+            instance.suggestInteractionProfileBindings(suggestedBindings);
+        } catch (const std::exception& e) {
+            // a runtime may not support every path of a profile (e.g. monado simulated);
+            // skip that profile instead of failing the whole session
+            Base::Console().warning("CoinXRWidget: skipping interaction profile bindings: {}\n", e.what());
+        }
     }
 
     {
@@ -848,12 +950,24 @@ void CoinXRWidget::prepareControls()
             {grabAction,
                         triggerValuePath[0]},
             {grabAction,
-                        triggerValuePath[1]}
+                        triggerValuePath[1]},
+            {squeezeAction,
+                        squeezeValuePath[0]},
+            {squeezeAction,
+                        squeezeValuePath[1]},
+            {menuButton,
+                        menuClickPath[0]}
         };
         suggestedBindings.suggestedBindings = bindings;
         suggestedBindings.interactionProfile = interactionProfilePath;
         suggestedBindings.countSuggestedBindings = sizeof(bindings) / sizeof(bindings[0]);
-        instance.suggestInteractionProfileBindings(suggestedBindings);
+        try {
+            instance.suggestInteractionProfileBindings(suggestedBindings);
+        } catch (const std::exception& e) {
+            // a runtime may not support every path of a profile (e.g. monado simulated);
+            // skip that profile instead of failing the whole session
+            Base::Console().warning("CoinXRWidget: skipping interaction profile bindings: {}\n", e.what());
+        }
     }
 
     xr::ActionSpaceCreateInfo actionSpaceInfo {};
@@ -1025,6 +1139,148 @@ bool CoinXRWidget::startXrFrame()
     return false;
 }
 
+bool CoinXRWidget::vrGetSnapshot(VRSnapshot& out)
+{
+    if (!xrSessionStarted || quit) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(vrMutex);
+    out = vrSnapshot;
+    return true;
+}
+
+std::vector<std::pair<std::string, int>> CoinXRWidget::vrPollEvents()
+{
+    std::lock_guard<std::mutex> lock(vrMutex);
+    std::vector<std::pair<std::string, int>> events = std::move(vrEvents);
+    vrEvents.clear();
+    return events;
+}
+
+void CoinXRWidget::vrQueueEvents(const std::vector<std::pair<std::string, int>>& events)
+{
+    std::lock_guard<std::mutex> lock(vrMutex);
+    vrEvents.insert(vrEvents.end(), events.begin(), events.end());
+}
+
+void CoinXRWidget::vrSetWorldTransform(const SbVec3f& translation, const SbRotation& rotation)
+{
+    std::lock_guard<std::mutex> lock(vrMutex);
+    worldTransform->translation.setValue(translation);
+    worldTransform->rotation.setValue(rotation);
+}
+
+void CoinXRWidget::vrGetWorldTransform(SbVec3f& translation, SbRotation& rotation)
+{
+    std::lock_guard<std::mutex> lock(vrMutex);
+    translation = worldTransform->translation.getValue();
+    rotation = worldTransform->rotation.getValue();
+}
+
+void CoinXRWidget::vrFillHeadSnapshot()
+{
+    std::lock_guard<std::mutex> lock(vrMutex);
+    vrSnapshot.headPosition = hmdpos;
+    vrSnapshot.headOrientation = hmdrot;
+    for_each_side_index([&](uint32_t eyeIndex) {
+        const auto& viewState = eyeViewStates[eyeIndex];
+        if (eyeIndex == 0) {
+            vrSnapshot.fovLeft = viewState.fov.angleLeft;
+            vrSnapshot.fovRight = viewState.fov.angleRight;
+            vrSnapshot.fovTop = viewState.fov.angleUp;
+            vrSnapshot.fovBottom = viewState.fov.angleDown;
+        }
+    });
+}
+
+void CoinXRWidget::vrFillControllerSnapshot(uint32_t i, const SbVec3f& pos, const SbRotation& rot,
+                                            bool poseActive)
+{
+    std::lock_guard<std::mutex> lock(vrMutex);
+    VRControllerSnapshot& c = vrSnapshot.controllers[i];
+    c.position = pos;
+    c.orientation = rot;
+    c.poseActive = poseActive;
+}
+
+void CoinXRWidget::vrFillActionMaps(uint32_t i,
+                                    const std::map<std::string, float>& analog,
+                                    const std::map<std::string, bool>& digital)
+{
+    std::vector<std::pair<std::string, int>> newEvents;
+    {
+        std::lock_guard<std::mutex> lock(vrMutex);
+        VRControllerSnapshot& c = vrSnapshot.controllers[i];
+        // edge events for boolean actions (a_pressed, menu_released, ...)
+        for (const auto& kv : digital) {
+            auto it = c.digitalActions.find(kv.first);
+            const bool prev = (it != c.digitalActions.end()) && it->second;
+            if (!prev && kv.second) {
+                newEvents.emplace_back(kv.first + "_pressed", static_cast<int>(i));
+            } else if (prev && !kv.second) {
+                newEvents.emplace_back(kv.first + "_released", static_cast<int>(i));
+            }
+        }
+        // edge events for the analog trigger (threshold 0.5)
+        auto trigIt = analog.find("trigger");
+        if (trigIt != analog.end()) {
+            auto prevIt = c.analogActions.find("trigger");
+            const float prev = (prevIt != c.analogActions.end()) ? prevIt->second : 0.0f;
+            if (prev < 0.5f && trigIt->second >= 0.5f) {
+                newEvents.emplace_back("trigger_pressed", static_cast<int>(i));
+            } else if (prev >= 0.5f && trigIt->second < 0.5f) {
+                newEvents.emplace_back("trigger_released", static_cast<int>(i));
+            }
+        }
+        c.analogActions = analog;
+        c.digitalActions = digital;
+    }
+    // Broadcast to registered Python handlers (Gui.VR.addEventHandler) first; a handler may
+    // steal an event by returning True. Only unconsumed events go to the pollEvents() queue,
+    // so user scripts and the internal Mod/VR logic do not compete for the same events.
+    std::vector<std::pair<std::string, int>> queued = newEvents;
+    if (!newEvents.empty()) {
+        Base::PyGILStateLocker gil;
+        queued = Gui::VRSessionPy::dispatchEvents(newEvents);
+    }
+    vrNoteStolenEdges(newEvents, queued);
+    if (!queued.empty()) {
+        std::lock_guard<std::mutex> lock(vrMutex);
+        vrEvents.insert(vrEvents.end(), queued.begin(), queued.end());
+    }
+}
+
+void CoinXRWidget::vrNoteStolenEdges(const std::vector<std::pair<std::string, int>>& all,
+                                     const std::vector<std::pair<std::string, int>>& unconsumed)
+{
+    // Called for every batch of input edge events (real hardware via vrFillActionMaps and
+    // synthetic via Gui.VR.simulateEvent). If a Python handler stole a trigger edge, the
+    // internal C++ trigger logic must not react to it (checked in updateXrGui).
+    auto occurred = [&](const char* name, uint32_t h) {
+        for (const auto& e : all) {
+            if (e.first == name && e.second == static_cast<int>(h)) return true;
+        }
+        return false;
+    };
+    auto survived = [&](const char* name, uint32_t h) {
+        for (const auto& e : unconsumed) {
+            if (e.first == name && e.second == static_cast<int>(h)) return true;
+        }
+        return false;
+    };
+    for (uint32_t h = 0; h < hands; ++h) {
+        if (occurred("trigger_pressed", h) && !survived("trigger_pressed", h)) {
+            vrTriggerPressStolen[h] = true;
+        }
+        if (occurred("trigger_released", h)) {
+            vrTriggerPressStolen[h] = false; // hold over; picking may resume on next press
+            if (!survived("trigger_released", h)) {
+                vrTriggerReleaseStolen[h] = true;
+            }
+        }
+    }
+}
+
 void CoinXRWidget::updateXrViews()
 {
     xr::ViewState vs;
@@ -1066,6 +1322,7 @@ void CoinXRWidget::updateXrViews()
         camera[eyeIndex]->bottom.setValue(nearPlane * pfBottom);
 
     });
+    vrFillHeadSnapshot();
 }
 
 void CoinXRWidget::updateXrControls()
@@ -1149,6 +1406,33 @@ void CoinXRWidget::updateXrControls()
         //triggers
         getInfo.action = grabAction;
         session.getActionStateFloat(getInfo, grabValue[i]);
+
+        // refresh the Python-readable input snapshot (Gui.VR)
+        vrFillControllerSnapshot(i, conpos[i], conrot[i], poseState.isActive != 0);
+
+        // generic name-keyed action map for the Python API (Gui.VR.controllerState()["actions"])
+        {
+            std::map<std::string, float> analog;
+            std::map<std::string, bool> digital;
+            for (const VRBoundAction& ba : vrBoundActions) {
+                xr::ActionStateGetInfo gi{};
+                gi.type = xr::StructureType::ActionStateGetInfo;
+                gi.action = ba.action;
+                gi.subactionPath = handPaths[i];
+                if (ba.isFloat) {
+                    xr::ActionStateFloat st{};
+                    st.type = xr::StructureType::ActionStateFloat;
+                    session.getActionStateFloat(gi, st);
+                    analog[ba.name] = st.currentState;
+                } else {
+                    xr::ActionStateBoolean st{};
+                    st.type = xr::StructureType::ActionStateBoolean;
+                    session.getActionStateBoolean(gi, st);
+                    digital[ba.name] = st.currentState != 0;
+                }
+            }
+            vrFillActionMaps(i, analog, digital);
+        }
 
         /*Base::Console().warning("Trigger %d: %f \n", i,
                                 grabValue[i].currentState);*/
@@ -1288,7 +1572,9 @@ void CoinXRWidget::updateXrGui()
     SbVec3f endVec = conTrans[secondaryConId]->translation.getValue() - rayAxis;
 
 
-    if (currTriggerVal[secondaryConId] >= 0.5f) //do traversal only if trigger pressed, because it is expensive
+    // do traversal only if trigger pressed (and the press was not stolen by a Python
+    // handler, Gui.VR.addEventHandler returning True), because it is expensive
+    if (currTriggerVal[secondaryConId] >= 0.5f && !vrTriggerPressStolen[secondaryConId])
     {
 
         mXRi->findPickedObject(wSep, vpReg,
@@ -1297,7 +1583,11 @@ void CoinXRWidget::updateXrGui()
                                     isNewPickedPoint, pickedPCoords);
 
     }
-    if (currTriggerVal[secondaryConId] < 0.5f && isNewPickedPoint == true) //teleport when trigger is released
+    // teleport when trigger is released, unless a Python event handler stole the
+    // "trigger_released" event (Gui.VR.addEventHandler returning True)
+    const bool triggerReleaseStolen = vrTriggerReleaseStolen[secondaryConId];
+    vrTriggerReleaseStolen[secondaryConId] = false;
+    if (currTriggerVal[secondaryConId] < 0.5f && isNewPickedPoint == true && !triggerReleaseStolen)
     {
         isNewPickedPoint = false;
         SoTransform *teleportTransf = new SoTransform;

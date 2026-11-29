@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+/****************************************************************************
+ *                                                                          *
+ *   Copyright (c) 2026 FreeCAD Developers                                 *
+ *                                                                          *
+ *   This file is part of the FreeCAD CAx development system.              *
+ *                                                                          *
+ *   This program is free software; you can redistribute it and/or modify *
+ *   under the terms of the GNU Lesser General Public License (GPL) as    *
+ *   published by the Free Software Foundation; either version 2 of the    *
+ *   License, or (at your option) any later version.                       *
+ *   See the LICENSE file in the root of this distribution for details.     *
+ *                                                                          *
+ ***************************************************************************/
+
+#include "PreCompiled.h"
+
+#if BUILD_OPENXR
+
+#include "VRSessionPy.h"
+#include "CoinXRWidget.h"
+#include "View3DInventorXRViewer.h"
+
+#include <Base/Interpreter.h>
+#include <algorithm>
+
+using namespace Gui;
+
+VRSessionPy* VRSessionPy::instance = nullptr;
+
+VRSessionPy* VRSessionPy::getInstance()
+{
+    if (!instance) {
+        instance = new VRSessionPy();
+    }
+    return instance;
+}
+
+VRSessionPy::VRSessionPy() = default;
+
+VRSessionPy::~VRSessionPy() = default;
+
+Py::Object VRSessionPy::repr()
+{
+    return Py::String("<VR session (FreeCADGui.VR)>");
+}
+
+Py::Object VRSessionPy::getattr(const char* name)
+{
+    return Py::PythonExtension<VRSessionPy>::getattr(name);
+}
+
+void VRSessionPy::init_type()
+{
+    behaviors().name("VR");
+    behaviors().doc("VR (OpenXR) input state reader; singleton exposed as FreeCADGui.VR");
+    behaviors().supportRepr();
+    behaviors().supportGetattr();
+
+    add_varargs_method(
+        "isActive",
+        &VRSessionPy::isActive,
+        "isActive() -> bool\n"
+        "--\n"
+        "\n"
+        "True while a VR session is running (the FreeCAD-XR view is open).");
+
+    add_varargs_method(
+        "headPose",
+        &VRSessionPy::headPose,
+        "headPose() -> dict\n"
+        "--\n"
+        "\n"
+        "Head pose of the HMD. Returns a dict with 'position' (x, y, z),\n"
+        "'orientation' (quaternion x, y, z, w) and 'fov' (left, right, top, bottom) in radians.");
+
+    add_varargs_method(
+        "controllerState",
+        &VRSessionPy::controllerState,
+        "controllerState(hand) -> dict\n"
+        "--\n"
+        "\n"
+        "State of one controller, hand = 0 (left) or 1 (right). Returns a dict with\n"
+        "'poseActive' (bool), 'position' (x, y, z), 'orientation' (quaternion x, y, z, w) and\n"
+        "'actions': a dict of all bound actions by name, e.g. {'trigger': 0.0, 'squeeze': 0.0,\n"
+        "'stick_x': 0.0, 'stick_y': 0.0, 'a': False, 'b': False, 'menu': False} -- new inputs\n"
+        "only add entries there, the API stays stable.");
+
+    add_varargs_method(
+        "pollEvents",
+        &VRSessionPy::pollEvents,
+        "pollEvents() -> list\n"
+        "--\n"
+        "\n"
+        "Returns and clears the pending input edge events. Each event is a tuple\n"
+        "(name, hand), e.g. ('trigger_pressed', 0) or ('trigger_released', 1).\n"
+        "Events consumed (stolen) by an addEventHandler() callback are not queued here.");
+
+    add_varargs_method(
+        "setWorldTransform",
+        &VRSessionPy::setWorldTransform,
+        "setWorldTransform(translation, orientation)\n"
+        "--\n"
+        "\n"
+        "Set the world transform applied to the VR scene.\n"
+        "translation = (x, y, z), orientation = quaternion (x, y, z, w).");
+
+    add_varargs_method(
+        "worldTransform",
+        &VRSessionPy::worldTransform,
+        "worldTransform() -> dict\n"
+        "--\n"
+        "\n"
+        "Current world transform of the VR scene: {'translation': (x, y, z),\n"
+        "'orientation': (x, y, z, w)} or None if VR is off.");
+
+    add_keyword_method(
+        "addEventHandler",
+        &VRSessionPy::addEventHandler,
+        "addEventHandler(fn, event=None, priority=0)\n"
+        "--\n"
+        "\n"
+        "Register a Python callback fn(name, hand) invoked for controller input edge events\n"
+        "(e.g. 'a_pressed', 'trigger_released'). If event is given, only matching events are\n"
+        "delivered. Handlers run in priority order (higher first); if fn returns a truthy\n"
+        "value the event is consumed ('stolen'): lower-priority handlers and pollEvents()\n"
+        "do not see it. The internal Mod/VR logic should register with a low priority\n"
+        "(e.g. -100) so user scripts can steal events from it.");
+
+    add_varargs_method(
+        "removeEventHandler",
+        &VRSessionPy::removeEventHandler,
+        "removeEventHandler(fn)\n"
+        "--\n"
+        "\n"
+        "Unregister a callback previously added with addEventHandler().");
+
+    add_varargs_method(
+        "simulateEvent",
+        &VRSessionPy::simulateEvent,
+        "simulateEvent(name, hand)\n"
+        "--\n"
+        "\n"
+        "Inject a synthetic input edge event, e.g. simulateEvent('a_pressed', 0). It goes\n"
+        "through the same dispatch path as real hardware events: handlers run in priority\n"
+        "order (a truthy return steals the event) and unconsumed events land in pollEvents().\n"
+        "Useful for testing user scripts without a headset.");
+}
+
+std::vector<std::pair<std::string, int>> VRSessionPy::dispatchEvents(
+    const std::vector<std::pair<std::string, int>>& events)
+{
+    std::vector<std::pair<std::string, int>> unconsumed = events;
+    if (!instance || events.empty()) {
+        return unconsumed;
+    }
+    std::lock_guard<std::mutex> lock(instance->handlersMutex);
+    for (const auto& ev : events) {
+        bool stolen = false;
+        for (const auto& h : instance->handlers) { // sorted by priority, descending
+            if (!h.filter.empty() && h.filter != ev.first) {
+                continue;
+            }
+            try {
+                Py::Tuple args(2);
+                args.setItem(0, Py::String(ev.first));
+                args.setItem(1, Py::Int(ev.second));
+                Py::Callable cb(h.fn);
+                Py::Object result = cb.apply(args);
+                if (result.ptr() && PyObject_IsTrue(result.ptr()) == 1) {
+                    stolen = true; // handler consumed the event
+                    break;
+                }
+            } catch (const Py::Exception&) {
+                Base::Console().error("Gui.VR event handler raised an exception\n");
+            }
+        }
+        if (stolen) {
+            unconsumed.erase(std::remove(unconsumed.begin(), unconsumed.end(), ev), unconsumed.end());
+        }
+    }
+    return unconsumed;
+}
+
+static CoinXRWidget* activeVrWidget()
+{
+    View3DInventorXRViewer* viewer = vrActiveViewer();
+    return viewer; // View3DInventorXRViewer derives from CoinXRWidget
+}
+
+Py::Object VRSessionPy::isActive(const Py::Tuple&)
+{
+    CoinXRWidget* w = activeVrWidget();
+    CoinXRWidget::VRSnapshot snap;
+    return Py::Boolean(w && w->vrGetSnapshot(snap));
+}
+
+static Py::Tuple vec3ToTuple(const SbVec3f& v)
+{
+    Py::Tuple t(3);
+    t.setItem(0, Py::Float(v[0]));
+    t.setItem(1, Py::Float(v[1]));
+    t.setItem(2, Py::Float(v[2]));
+    return t;
+}
+
+static Py::Tuple quatToTuple(const SbRotation& rot)
+{
+    const SbVec4f& q = rot.getValue();
+    Py::Tuple t(4);
+    t.setItem(0, Py::Float(q[0]));
+    t.setItem(1, Py::Float(q[1]));
+    t.setItem(2, Py::Float(q[2]));
+    t.setItem(3, Py::Float(q[3]));
+    return t;
+}
+
+static Py::Dict poseToDict(const SbVec3f& pos, const SbRotation& rot)
+{
+    Py::Dict dict;
+    dict.setItem("position", vec3ToTuple(pos));
+    dict.setItem("orientation", quatToTuple(rot));
+    return dict;
+}
+
+Py::Object VRSessionPy::headPose(const Py::Tuple&)
+{
+    CoinXRWidget* w = activeVrWidget();
+    CoinXRWidget::VRSnapshot snap;
+    if (!w || !w->vrGetSnapshot(snap)) {
+        return Py::None();
+    }
+    Py::Dict dict = poseToDict(snap.headPosition, snap.headOrientation);
+    Py::Tuple fov(4);
+    fov.setItem(0, Py::Float(snap.fovLeft));
+    fov.setItem(1, Py::Float(snap.fovRight));
+    fov.setItem(2, Py::Float(snap.fovTop));
+    fov.setItem(3, Py::Float(snap.fovBottom));
+    dict.setItem("fov", fov);
+    return dict;
+}
+
+Py::Object VRSessionPy::controllerState(const Py::Tuple& args)
+{
+    CoinXRWidget* w = activeVrWidget();
+    CoinXRWidget::VRSnapshot snap;
+    if (!w || !w->vrGetSnapshot(snap)) {
+        return Py::None();
+    }
+    int hand = 0;
+    if (args.length() > 0) {
+        PyObject* o = args[0].ptr();
+        if (PyFloat_Check(o)) {
+            hand = static_cast<int>(PyFloat_AsDouble(o));
+        } else if (PyLong_Check(o)) {
+            hand = static_cast<int>(PyLong_AsLong(o));
+        } else {
+            throw Py::TypeError("hand must be an int (0 = left, 1 = right)");
+        }
+    }
+    if (hand < 0 || hand >= 2) {
+        throw Py::ValueError("hand must be 0 (left) or 1 (right)");
+    }
+    const CoinXRWidget::VRControllerSnapshot& c = snap.controllers[hand];
+    Py::Dict dict = poseToDict(c.position, c.orientation);
+    dict.setItem("poseActive", Py::Boolean(c.poseActive));
+    // Generic name-keyed map of all bound actions (future-proof: new buttons only add
+    // entries here, e.g. actions["a"], actions["menu"], actions["squeeze"],
+    // actions["trigger"], actions["stick_x"], actions["stick_y"]).
+    Py::Dict actions;
+    for (const auto& kv : c.analogActions) {
+        actions.setItem(kv.first.c_str(), Py::Float(kv.second));
+    }
+    for (const auto& kv : c.digitalActions) {
+        actions.setItem(kv.first.c_str(), Py::Boolean(kv.second));
+    }
+    dict.setItem("actions", actions);
+    return dict;
+}
+
+Py::Object VRSessionPy::pollEvents(const Py::Tuple&)
+{
+    Py::List list;
+    CoinXRWidget* w = activeVrWidget();
+    if (!w) {
+        return list;
+    }
+    for (const auto& ev : w->vrPollEvents()) {
+        Py::Tuple item(2);
+        item.setItem(0, Py::String(ev.first));
+        item.setItem(1, Py::Int(ev.second));
+        list.append(item);
+    }
+    return list;
+}
+
+static int pyToInt(const Py::Object& o, const char* what)
+{
+    PyObject* p = o.ptr();
+    if (PyLong_Check(p)) {
+        return static_cast<int>(PyLong_AsLong(p));
+    }
+    if (PyFloat_Check(p)) {
+        return static_cast<int>(PyFloat_AsDouble(p));
+    }
+    throw Py::TypeError(std::string(what) + " must be an int");
+}
+
+Py::Object VRSessionPy::addEventHandler(const Py::Tuple& args, const Py::Dict& kwargs)
+{
+    if (args.length() < 1) {
+        throw Py::ValueError("addEventHandler(fn, event=None, priority=0) expected");
+    }
+    PyObject* fn = args[0].ptr();
+    if (!PyCallable_Check(fn)) {
+        throw Py::TypeError("fn must be callable");
+    }
+    // positional overrides: addEventHandler(fn, event, priority); kwargs may also be used
+    std::string filter;
+    int priority = 0;
+    if (args.length() > 1 && !args[1].isNone()) {
+        filter = static_cast<std::string>(Py::String(args[1]));
+    }
+    if (args.length() > 2 && !args[2].isNone()) {
+        priority = pyToInt(args[2], "priority");
+    }
+    if (kwargs.hasKey("event") && !kwargs.getItem("event").isNone()) {
+        filter = static_cast<std::string>(Py::String(kwargs.getItem("event")));
+    }
+    if (kwargs.hasKey("priority") && !kwargs.getItem("priority").isNone()) {
+        priority = pyToInt(kwargs.getItem("priority"), "priority");
+    }
+    std::lock_guard<std::mutex> lock(instance->handlersMutex);
+    // NB: Py::Object(ptr, owned=false) increfs the borrowed pointer from args; passing
+    // owned=true here would decref a reference we do not own and crash later.
+    EventHandler h{ Py::Object(fn), filter, priority };
+    // keep sorted by priority, descending (stable for equal priorities)
+    auto pos = std::lower_bound(instance->handlers.begin(), instance->handlers.end(), h,
+                                [](const EventHandler& a, const EventHandler& b) { return a.priority > b.priority; });
+    instance->handlers.insert(pos, std::move(h));
+    return Py::None();
+}
+
+Py::Object VRSessionPy::removeEventHandler(const Py::Tuple& args)
+{
+    if (args.length() < 1) {
+        throw Py::ValueError("removeEventHandler(fn) expected");
+    }
+    PyObject* fn = args[0].ptr();
+    std::lock_guard<std::mutex> lock(instance->handlersMutex);
+    for (auto it = instance->handlers.begin(); it != instance->handlers.end(); ++it) {
+        if (it->fn.ptr() == fn) {
+            instance->handlers.erase(it);
+            return Py::None();
+        }
+    }
+    throw Py::ValueError("handler not registered");
+}
+
+Py::Object VRSessionPy::simulateEvent(const Py::Tuple& args)
+{
+    if (args.length() < 2) {
+        throw Py::ValueError("simulateEvent(name, hand) expected");
+    }
+    std::string name = static_cast<std::string>(Py::String(args[0]));
+    PyObject* h = args[1].ptr();
+    int hand = 0;
+    if (PyLong_Check(h)) {
+        hand = static_cast<int>(PyLong_AsLong(h));
+    } else if (PyFloat_Check(h)) {
+        hand = static_cast<int>(PyFloat_AsDouble(h));
+    } else {
+        throw Py::TypeError("hand must be an int");
+    }
+    std::vector<std::pair<std::string, int>> events{ { name, hand } };
+    // GIL is held (called from Python); dispatch like a real event
+    std::vector<std::pair<std::string, int>> unconsumed = dispatchEvents(events);
+    CoinXRWidget* w = activeVrWidget();
+    if (w) {
+        // same stolen-edge bookkeeping as for real hardware events, so simulateEvent
+        // exercises the C++ gates (picking ray / teleport) exactly like a real press
+        w->vrNoteStolenEdges(events, unconsumed);
+        w->vrQueueEvents(unconsumed);
+    }
+    return Py::None();
+}
+
+Py::Object VRSessionPy::worldTransform(const Py::Tuple&)
+{
+    CoinXRWidget* w = activeVrWidget();
+    if (!w) {
+        return Py::None();
+    }
+    SbVec3f t;
+    SbRotation r;
+    w->vrGetWorldTransform(t, r);
+    Py::Dict dict;
+    dict.setItem("translation", vec3ToTuple(t));
+    dict.setItem("orientation", quatToTuple(r));
+    return dict;
+}
+
+Py::Object VRSessionPy::setWorldTransform(const Py::Tuple& args)
+{
+    CoinXRWidget* w = activeVrWidget();
+    if (!w) {
+        throw Py::RuntimeError("no active VR session");
+    }
+    if (args.size() != 2) {
+        throw Py::ValueError("setWorldTransform(translation, orientation) expected");
+    }
+    Py::Sequence t(args[0]);
+    Py::Sequence q(args[1]);
+    if (t.size() != 3 || q.size() != 4) {
+        throw Py::ValueError("translation must be (x, y, z) and orientation (x, y, z, w)");
+    }
+    auto asFloat = [](const Py::Object& o) {
+        PyObject* p = o.ptr();
+        if (PyFloat_Check(p)) {
+            return static_cast<float>(PyFloat_AsDouble(p));
+        }
+        if (PyLong_Check(p)) {
+            return static_cast<float>(PyLong_AsLong(p));
+        }
+        throw Py::TypeError("expected numbers");
+    };
+    SbVec3f translation(asFloat(t[0]), asFloat(t[1]), asFloat(t[2]));
+    SbRotation rotation(asFloat(q[0]), asFloat(q[1]), asFloat(q[2]), asFloat(q[3]));
+    w->vrSetWorldTransform(translation, rotation);
+    return Py::None();
+}
+
+#endif  // BUILD_OPENXR

@@ -99,6 +99,13 @@ void View3DInventorXRViewer::keyPressEvent(QKeyEvent *event)
 // static test code ================================================================================
 static View3DInventorXRViewer *window=0;
 
+namespace Gui {
+View3DInventorXRViewer* vrActiveViewer()
+{
+    return window;
+}
+} // namespace Gui
+
 void xrStop()
 {
 
