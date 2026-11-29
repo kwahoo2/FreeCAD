@@ -86,6 +86,29 @@ CoinXRWidget::CoinXRWidget() : QOpenGLWidget()
     // sharing (Coin: "Error when setting up the GL context") for this and the main 3D view.
     setFormat(format);
 
+    // Dedicated offscreen context for all XR rendering, sharing the global share context
+    // (which the preview widget's context also shares). Rendering into an offscreen surface
+    // decouples the XR frame rate from the preview window's swap interval / vsync.
+    xrContext = new QOpenGLContext();
+    xrContext->setFormat(format);
+    xrContext->setShareContext(QOpenGLContext::globalShareContext());
+    if (!xrContext->create()) {
+        Base::Console().warning("CoinXRWidget: failed to create the offscreen XR GL context, falling back to the widget context \n");
+        delete xrContext;
+        xrContext = nullptr;
+    } else {
+        offsSurface = new QOffscreenSurface();
+        offsSurface->setFormat(format);
+        offsSurface->create();
+        if (!offsSurface->isValid()) {
+            Base::Console().warning("CoinXRWidget: failed to create the offscreen surface, falling back to the widget context \n");
+            delete offsSurface;
+            offsSurface = nullptr;
+            delete xrContext;
+            xrContext = nullptr;
+        }
+    }
+
     prepareXrInstance();
     prepareXrSystem();
     m_nScreenWidth = m_nRenderWidth / flatScale;
@@ -100,11 +123,32 @@ CoinXRWidget::CoinXRWidget() : QOpenGLWidget()
 
 CoinXRWidget::~CoinXRWidget()
 {
-    makeCurrent();
+    if (xrTimer) {
+        xrTimer->stop();
+    }
+    // GL objects were created in the offscreen XR context; destroy them there.
+    makeXrCurrent();
 
     for_each_side_index([&](uint32_t eyeIndex) {
         rootScene[eyeIndex]->unref();
     });
+
+    if (fboMsaa != 0) {
+        glDeleteFramebuffers(1, &fboMsaa);
+        fboMsaa = 0;
+    }
+    if (rboColorMsaa != 0) {
+        glDeleteRenderbuffers(1, &rboColorMsaa);
+        rboColorMsaa = 0;
+    }
+    if (rboDepthStencilMsaa != 0) {
+        glDeleteRenderbuffers(1, &rboDepthStencilMsaa);
+        rboDepthStencilMsaa = 0;
+    }
+    if (mirrorTexture != 0) {
+        glDeleteTextures(1, &mirrorTexture);
+        mirrorTexture = 0;
+    }
 
     if (fbo.id != 0) {
         glDeleteFramebuffers(1, &fbo.id);
@@ -132,7 +176,15 @@ CoinXRWidget::~CoinXRWidget()
     }
     delete  mXRi;
     delete m_sceneManager;
-    doneCurrent();
+    doneXrCurrent();
+    if (xrContext) {
+        delete xrContext;
+        xrContext = nullptr;
+    }
+    if (offsSurface) {
+        delete offsSurface;
+        offsSurface = nullptr;
+    }
     Base::Console().warning("OpenXR session closed \n");
 }
 
@@ -162,74 +214,106 @@ void CoinXRWidget::initializeGL()
 {
     makeCurrent();
     initializeOpenGLFunctions();
-    glEnable(GL_MULTISAMPLE);
 
     if (!xrSessionStarted) {
         xrSessionStarted = true;
+        // All XR rendering happens in the offscreen context (shared with this widget's
+        // context). The render loop is a QTimer, so the XR frame rate is not limited by
+        // this preview window's swap interval / vsync (same approach as freecad-xr-workbench).
+        makeXrCurrent();
         prepareXrSession();
-        // prepareXrSession() ends with doneCurrent(); make the context current again so that
-        // the GL calls below and the SoSceneManager GL glue setup have a valid current context.
-        makeCurrent();
+        // prepareXrSession() ends with doneXrCurrent(); make the XR context current again so
+        // that the GL calls below and the SoSceneManager GL glue setup have a current context.
+        makeXrCurrent();
         while (glGetError() != GL_NO_ERROR) {} // clear errors possibly left by XR session setup
         prepareXrSwapchain();
         prepareXrCompositionLayers();
         prepareControls();
         prepareScene();
+        createXrFramebuffers();
+        doneXrCurrent();
+        makeCurrent(); // restore the widget context for paintGL
+
+        xrTimer = new QTimer(this);
+        connect(xrTimer, &QTimer::timeout, this, [this]() { renderXrFrame(); });
+        xrTimer->start(0);
+    }
+}
+
+void CoinXRWidget::createXrFramebuffers()
+{
+    // Called with the XR (offscreen) context current.
+    glEnable(GL_MULTISAMPLE);
+    const GLsizei w = static_cast<GLsizei>(m_nRenderWidth);
+    const GLsizei h = static_cast<GLsizei>(m_nRenderHeight);
+
+    GLint maxSamples = 0;
+    glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
+    if (maxSamples > 0 && msaaSamples > maxSamples) {
+        msaaSamples = maxSamples;
     }
 
-    // Store old framebuffer.
-    GLint oldfb;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oldfb);
-    // Create a depth renderbuffer compatible with the Swapchain sample count and size
+    // Multisampled intermediate render target; color format matches the swapchain so the
+    // resolve blit below needs no format conversion.
+    glGenRenderbuffers(1, &rboColorMsaa);
+    glBindRenderbuffer(GL_RENDERBUFFER, rboColorMsaa);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, msaaSamples, GL_SRGB8_ALPHA8, w, h);
+
+    glGenRenderbuffers(1, &rboDepthStencilMsaa);
+    glBindRenderbuffer(GL_RENDERBUFFER, rboDepthStencilMsaa);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, msaaSamples, GL_DEPTH24_STENCIL8, w, h);
+
+    glGenFramebuffers(1, &fboMsaa);
+    glBindFramebuffer(GL_FRAMEBUFFER, fboMsaa);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rboColorMsaa);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rboDepthStencilMsaa);
+
+    // Single-sample framebuffer: swapchain images are attached here as the resolve target.
     glGenRenderbuffers(1, &fbo.depthBuffer);
     glBindRenderbuffer(GL_RENDERBUFFER, fbo.depthBuffer);
-    if (swapchainCreateInfo.sampleCount == 1) {
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, static_cast<GLsizei>(swapchainCreateInfo.width), static_cast<GLsizei>(swapchainCreateInfo.height));
-    } else {
-        glRenderbufferStorageMultisample(GL_RENDERBUFFER, static_cast<GLsizei>(swapchainCreateInfo.sampleCount), GL_DEPTH24_STENCIL8,
-                                         static_cast<GLsizei>(swapchainCreateInfo.width), static_cast<GLsizei>(swapchainCreateInfo.height));
-    }
-
-    // Create a framebuffer and attach the depth buffer to it
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
     glGenFramebuffers(1, &fbo.id);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo.id);
-    glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, fbo.depthBuffer);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(oldfb));
-    doneCurrent();
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo.id);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, fbo.depthBuffer);
+
+    // Mirror texture: single-sample copy of the resolved XR image, drawn by paintGL() in the
+    // preview widget (a textured quad is used because glBlitFramebuffer between FBOs owned by
+    // two different shared contexts is not allowed on some implementations).
+    glGenTextures(1, &mirrorTexture);
+    glBindTexture(GL_TEXTURE_2D, mirrorTexture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
 }
-void CoinXRWidget::paintGL()
+
+void CoinXRWidget::renderXrFrame()
 {
-    pollXrEvents();
-    if (quit) {
+    if (quit || !xrSessionStarted) {
         return;
     }
-    // Drain any stale GL errors (e.g. legacy matrix calls from resizeGL are invalid in a
-    // core-profile context). Otherwise the first SoSceneManager render reports
-    // "cc_glglue_instance(): Error when setting up the GL context".
-    while (glGetError() != GL_NO_ERROR) {}
-    GLint oldfb;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oldfb);
-
-    if (startXrFrame()) {
+    makeXrCurrent();
+    pollXrEvents();
+    if (!quit && startXrFrame()) {
         updateXrViews();
         updateXrControls();
         if (frameState.shouldRender) {
             // Clear state pollution
             glUseProgram(0);
+            while (glGetError() != GL_NO_ERROR) {}
 
             uint32_t swapchainIndex;
 
             swapchain.acquireSwapchainImage(xr::SwapchainImageAcquireInfo{}, &swapchainIndex);
             swapchain.waitSwapchainImage(xr::SwapchainImageWaitInfo{ xr::Duration::infinite() });
-#if defined XR_USE_PLATFORM_XLIB
-            if (glxContext) { //SteamVR bug workaround https://github.com/ValveSoftware/SteamVR-for-Linux/issues/421
-                glXMakeCurrent(xDisplay, glxDrawable, glxContext); // only on the Xlib/GLX path (not on Wayland/EGL)
-            }
-#endif
-            glBindFramebuffer(GL_FRAMEBUFFER, fbo.id);
-            glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, swapchainImages[swapchainIndex].image, 0);
 
-            // "render" to the swapchain image
+            // render both eyes into the multisampled framebuffer
+            glBindFramebuffer(GL_FRAMEBUFFER, fboMsaa);
+            glViewport(0, 0, static_cast<GLsizei>(m_nRenderWidth), static_cast<GLsizei>(m_nRenderHeight));
             glEnable(GL_SCISSOR_TEST);
             glScissor(0, 0, static_cast<int32_t>(m_nRenderWidth) / 2, static_cast<int32_t>(m_nRenderHeight));
             vpReg.setViewportPixels(0, 0, static_cast<short>(m_nRenderWidth) / 2, static_cast<short>(m_nRenderHeight));
@@ -252,25 +336,32 @@ void CoinXRWidget::paintGL()
             glDisable(GL_CULL_FACE);
             glDisable(GL_DEPTH_TEST);
             glClearDepth(1.0);
-
-            // fast blit from the fbo to the window surface
             glDisable(GL_SCISSOR_TEST);
+
             // Force alpha to 1 (alpha-only clear, RGB untouched): Coin clears the scene with
             // alpha 0 (SoSceneManager::setBackgroundColor uses SbColor4f(color, 0)) and the
-            // blit copies alpha into the widget framebuffer.
+            // resolve below copies alpha into the swapchain image / mirror texture.
             glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
             glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(oldfb));
+
+            // resolve the MSAA framebuffer into the swapchain image
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo.id);
+            glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, swapchainImages[swapchainIndex].image, 0);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fboMsaa);
             glBlitFramebuffer(
                         0, 0, static_cast<int>(m_nRenderWidth), static_cast<int>(m_nRenderHeight),
-                        0, 0, static_cast<int>(m_nScreenWidth), static_cast<int>(m_nScreenHeight),
+                        0, 0, static_cast<int>(m_nRenderWidth), static_cast<int>(m_nRenderHeight),
                         GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
-
-            // Continue rendering to the original frame buffer (likely 0, the onscreen buffer).
-            glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(oldfb));
+            // copy the resolved image into the mirror texture for the preview widget
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo.id);
+            glBindTexture(GL_TEXTURE_2D, mirrorTexture);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0,
+                                static_cast<GLsizei>(m_nRenderWidth), static_cast<GLsizei>(m_nRenderHeight));
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
             Q_ASSERT(!glGetError());
             swapchain.releaseSwapchainImage(xr::SwapchainImageReleaseInfo{});
 
@@ -285,8 +376,55 @@ void CoinXRWidget::paintGL()
             this->setWindowTitle(QString::fromStdString("FreeCAD OpenXR - Framerate: ") + QString::number(frt) + QString::fromStdString(" FPS"));
         }
         endXrFrame();
-        update(); //schedule QOpenGL composition
+        update(); //schedule preview repaint (paintGL draws mirrorTexture)
         updateXrGui();
+    }
+    doneXrCurrent();
+}
+
+void CoinXRWidget::paintGL()
+{
+    // The XR image is rendered offscreen by renderXrFrame(); here we only draw the mirror
+    // texture as a fullscreen quad. Legacy GL is fine: the widget uses a compatibility context.
+    glViewport(0, 0, width(), height());
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(-1.0, 1.0, -1.0, 1.0, -1.0, 1.0);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (mirrorTexture != 0) {
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, mirrorTexture);
+        glBegin(GL_QUADS);
+        glTexCoord2f(0.0f, 0.0f); glVertex2f(-1.0f, -1.0f);
+        glTexCoord2f(1.0f, 0.0f); glVertex2f(1.0f, -1.0f);
+        glTexCoord2f(1.0f, 1.0f); glVertex2f(1.0f, 1.0f);
+        glTexCoord2f(0.0f, 1.0f); glVertex2f(-1.0f, 1.0f);
+        glEnd();
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glDisable(GL_TEXTURE_2D);
+    }
+}
+
+void CoinXRWidget::makeXrCurrent()
+{
+    if (xrContext && offsSurface) {
+        xrContext->makeCurrent(offsSurface);
+    } else {
+        makeCurrent();
+    }
+}
+
+void CoinXRWidget::doneXrCurrent()
+{
+    if (xrContext && offsSurface) {
+        xrContext->doneCurrent();
+    } else {
+        doneCurrent();
     }
 }
 
@@ -373,7 +511,7 @@ void CoinXRWidget::prepareXrSession()
     // On a Wayland session Qt uses an EGL context, so the GLX (Xlib) binding cannot be used.
     // Use Monado's XR_MNDX_egl_enable binding instead (same as the freecad-xr-workbench/pyopenxr).
     if (QGuiApplication::platformName() == QLatin1String("wayland")) {
-        makeCurrent();
+        makeXrCurrent(); // the XR session is bound to the offscreen context
         EGLDisplay eglDisplay = eglGetCurrentDisplay();
         EGLContext eglContext = eglGetCurrentContext();
         if (!eglDisplay || !eglContext) {
@@ -406,7 +544,7 @@ void CoinXRWidget::prepareXrSession()
         auto referenceSpaces = session.enumerateReferenceSpacesToVector();
         space = session.createReferenceSpace(xr::ReferenceSpaceCreateInfo(xr::ReferenceSpaceType::Stage, xr::Posef()));
         auto swapchainFormats = session.enumerateSwapchainFormatsToVector();
-        doneCurrent();
+        doneXrCurrent();
         return;
     }
 #endif
@@ -414,7 +552,7 @@ void CoinXRWidget::prepareXrSession()
     //https://www.khronos.org/registry/OpenXR/specs/1.0/man/html/XrGraphicsBindingOpenGLXlibKHR.html
 #if defined XR_USE_PLATFORM_XLIB
 
-    makeCurrent();
+    makeXrCurrent(); // the XR session is bound to the offscreen context
 
     uint32_t visualid = 0;
     GLXFBConfig glxFBConfig = nullptr;
@@ -501,7 +639,7 @@ void CoinXRWidget::prepareXrSession()
     space = session.createReferenceSpace(xr::ReferenceSpaceCreateInfo(xr::ReferenceSpaceType::Stage, xr::Posef())); //better for room-scale, origin in the middle of the floor
 
     auto swapchainFormats = session.enumerateSwapchainFormatsToVector();
-    doneCurrent();
+    doneXrCurrent();
 }
 void CoinXRWidget::prepareXrSwapchain()
 {
