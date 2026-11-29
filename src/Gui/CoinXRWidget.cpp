@@ -37,6 +37,18 @@
 
 #include "Base/Exception.h"
 #include <Base/Console.h>
+#include <QGuiApplication>
+#include <QOpenGLContext>
+
+namespace {
+// Newer OpenXR-Hpp no longer provides xr::for_each_side_index; iterate both eyes explicitly.
+template<typename F>
+void for_each_side_index(F&& f)
+{
+    f(uint32_t {0});
+    f(uint32_t {1});
+}
+}  // namespace
 
 #if BUILD_OPENXR
 
@@ -52,29 +64,35 @@ CoinXRWidget::CoinXRWidget() : QOpenGLWidget()
     format = this->format();
     oldFormat = format;
     format.setSwapInterval(0); //Disable vsync, otherwise Qt would sync HMD with flat screen which is a lot slower in most cases
-    format.setProfile(QSurfaceFormat::OpenGLContextProfile::CoreProfile);
-    format.setMajorVersion(4);
-    format.setMinorVersion(5);
+    // NB: keep a compatibility context. Coin's renderer relies on legacy GL (display lists,
+    // glPushAttrib); in a core-profile context those are invalid and nothing but the clear
+    // color gets drawn (plus "cc_glglue_instance(): Error when setting up the GL context").
+    format.setProfile(QSurfaceFormat::OpenGLContextProfile::CompatibilityProfile);
     format.setRedBufferSize(8);
     format.setGreenBufferSize(8);
     format.setBlueBufferSize(8);
     format.setDepthBufferSize(24);
     format.setStencilBufferSize(8);
-    format.setAlphaBufferSize(8);
+    // No alpha channel on the preview window: the blit below copies the swapchain's alpha
+    // (Coin clears with alpha 0), which made the preview window semi-transparent on Wayland.
+    format.setAlphaBufferSize(0);
     format.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
-    format.setSamples(8); //MSAA
-    this->format().setDefaultFormat(format);
+    // NB: no MSAA on this widget. The preview is produced by glBlitFramebuffer from the XR
+    // swapchain FBO into the widget's framebuffer, and blitting into a multisampled
+    // framebuffer fails with GL_INVALID_OPERATION (preview stayed black). The XR swapchain
+    // carries its own sample count; the flat preview does not need MSAA.
+    // Set the format on this widget only. Calling QSurfaceFormat::setDefaultFormat() here would
+    // change the global default after the shared context already exists, breaking GL context
+    // sharing (Coin: "Error when setting up the GL context") for this and the main 3D view.
+    setFormat(format);
 
     prepareXrInstance();
     prepareXrSystem();
     m_nScreenWidth = m_nRenderWidth / flatScale;
     m_nScreenHeight = m_nRenderHeight / flatScale;
     resize(static_cast<int>(m_nScreenWidth), static_cast<int>(m_nScreenHeight));
-    prepareXrSession();
-    prepareXrSwapchain();
-    prepareXrCompositionLayers();
-    prepareControls();
-    prepareScene();
+    // Session creation needs a current GL context, so it is deferred to initializeGL()
+    // (called once the widget is shown and its OpenGL context exists).
 
     eTimer.start();
 
@@ -84,7 +102,7 @@ CoinXRWidget::~CoinXRWidget()
 {
     makeCurrent();
 
-    xr::for_each_side_index([&](uint32_t eyeIndex) {
+    for_each_side_index([&](uint32_t eyeIndex) {
         rootScene[eyeIndex]->unref();
     });
 
@@ -114,9 +132,8 @@ CoinXRWidget::~CoinXRWidget()
     }
     delete  mXRi;
     delete m_sceneManager;
-    format().setDefaultFormat(oldFormat);
     doneCurrent();
-    Base::Console().Warning("OpenXR session closed \n");
+    Base::Console().warning("OpenXR session closed \n");
 }
 
 void CoinXRWidget::setBackgroundColor(const SbColor &Col)
@@ -146,6 +163,20 @@ void CoinXRWidget::initializeGL()
     makeCurrent();
     initializeOpenGLFunctions();
     glEnable(GL_MULTISAMPLE);
+
+    if (!xrSessionStarted) {
+        xrSessionStarted = true;
+        prepareXrSession();
+        // prepareXrSession() ends with doneCurrent(); make the context current again so that
+        // the GL calls below and the SoSceneManager GL glue setup have a valid current context.
+        makeCurrent();
+        while (glGetError() != GL_NO_ERROR) {} // clear errors possibly left by XR session setup
+        prepareXrSwapchain();
+        prepareXrCompositionLayers();
+        prepareControls();
+        prepareScene();
+    }
+
     // Store old framebuffer.
     GLint oldfb;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oldfb);
@@ -172,6 +203,10 @@ void CoinXRWidget::paintGL()
     if (quit) {
         return;
     }
+    // Drain any stale GL errors (e.g. legacy matrix calls from resizeGL are invalid in a
+    // core-profile context). Otherwise the first SoSceneManager render reports
+    // "cc_glglue_instance(): Error when setting up the GL context".
+    while (glGetError() != GL_NO_ERROR) {}
     GLint oldfb;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oldfb);
 
@@ -187,7 +222,9 @@ void CoinXRWidget::paintGL()
             swapchain.acquireSwapchainImage(xr::SwapchainImageAcquireInfo{}, &swapchainIndex);
             swapchain.waitSwapchainImage(xr::SwapchainImageWaitInfo{ xr::Duration::infinite() });
 #if defined XR_USE_PLATFORM_XLIB
-            glXMakeCurrent(xDisplay, glxDrawable, glxContext); //SteamVR bug workaround https://github.com/ValveSoftware/SteamVR-for-Linux/issues/421
+            if (glxContext) { //SteamVR bug workaround https://github.com/ValveSoftware/SteamVR-for-Linux/issues/421
+                glXMakeCurrent(xDisplay, glxDrawable, glxContext); // only on the Xlib/GLX path (not on Wayland/EGL)
+            }
 #endif
             glBindFramebuffer(GL_FRAMEBUFFER, fbo.id);
             glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, swapchainImages[swapchainIndex].image, 0);
@@ -218,6 +255,13 @@ void CoinXRWidget::paintGL()
 
             // fast blit from the fbo to the window surface
             glDisable(GL_SCISSOR_TEST);
+            // Force alpha to 1 (alpha-only clear, RGB untouched): Coin clears the scene with
+            // alpha 0 (SoSceneManager::setBackgroundColor uses SbColor4f(color, 0)) and the
+            // blit copies alpha into the widget framebuffer.
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+            glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(oldfb));
             glBlitFramebuffer(
                         0, 0, static_cast<int>(m_nRenderWidth), static_cast<int>(m_nRenderHeight),
@@ -249,8 +293,8 @@ void CoinXRWidget::paintGL()
 void CoinXRWidget::prepareXrInstance()
 {
     std::unordered_map<std::string, xr::ExtensionProperties> discoveredExtensions;
-    for (const auto& extensionProperties : xr::enumerateInstanceExtensionProperties(nullptr)) {
-        discoveredExtensions.insert({ extensionProperties.extensionName, extensionProperties });
+    for (const auto& extensionProperties : xr::enumerateInstanceExtensionPropertiesToVector(nullptr)) {
+        discoveredExtensions.emplace(extensionProperties.extensionName, extensionProperties);
     }
 
     std::vector<const char*> requestedExtensions;
@@ -260,6 +304,14 @@ void CoinXRWidget::prepareXrInstance()
         throw Base::TypeError(str.str());
     }
     requestedExtensions.push_back(XR_KHR_OPENGL_ENABLE_EXTENSION_NAME);
+#if defined(Q_OS_LINUX)
+    // On Wayland the session uses an EGL context, which Monado provides via XR_MNDX_egl_enable
+    // (same as the freecad-xr-workbench/pyopenxr).
+    if (QGuiApplication::platformName() == QLatin1String("wayland")
+        && discoveredExtensions.count(XR_MNDX_EGL_ENABLE_EXTENSION_NAME)) {
+        requestedExtensions.push_back(XR_MNDX_EGL_ENABLE_EXTENSION_NAME);
+    }
+#endif
 
     xr::InstanceCreateInfo ici{ {},
                                 { "FreeCAD_XR", 0, "openXrSamples", 0, xr::Version::current() },
@@ -285,7 +337,7 @@ void CoinXRWidget::prepareXrSystem()
 
     // Find out what view configurations we have available
     {
-        auto viewConfigTypes = instance.enumerateViewConfigurations(systemId);
+        auto viewConfigTypes = instance.enumerateViewConfigurationsToVector(systemId);
         auto viewConfigType = viewConfigTypes[0];
         if (viewConfigType != xr::ViewConfigurationType::PrimaryStereo) {
             throw std::runtime_error("Example only supports stereo-based HMD rendering");
@@ -293,7 +345,7 @@ void CoinXRWidget::prepareXrSystem()
 
     }
     std::vector<xr::ViewConfigurationView> viewConfigViews =
-            instance.enumerateViewConfigurationViews(systemId, xr::ViewConfigurationType::PrimaryStereo);
+            instance.enumerateViewConfigurationViewsToVector(systemId, xr::ViewConfigurationType::PrimaryStereo);
 
     if (viewConfigViews.size() != 2) {
         throw std::runtime_error("Unexpected number of view configurations");
@@ -310,9 +362,55 @@ void CoinXRWidget::prepareXrSystem()
 }
 void CoinXRWidget::prepareXrSession()
 {
+    xr::SessionCreateInfo sci{ {}, systemId };
+
 #if defined XR_USE_PLATFORM_WIN32
     xr::GraphicsBindingOpenGLWin32KHR graphicsBinding{ wglGetCurrentDC(), wglGetCurrentContext() };
+    sci.next = &graphicsBinding;
 #endif
+
+#if defined XR_USE_PLATFORM_EGL && defined(Q_OS_LINUX)
+    // On a Wayland session Qt uses an EGL context, so the GLX (Xlib) binding cannot be used.
+    // Use Monado's XR_MNDX_egl_enable binding instead (same as the freecad-xr-workbench/pyopenxr).
+    if (QGuiApplication::platformName() == QLatin1String("wayland")) {
+        makeCurrent();
+        EGLDisplay eglDisplay = eglGetCurrentDisplay();
+        EGLContext eglContext = eglGetCurrentContext();
+        if (!eglDisplay || !eglContext) {
+            throw std::runtime_error("No current EGL display/context for the XR session");
+        }
+        EGLConfig eglConfig = nullptr;
+        EGLint configId = 0;
+        if (eglQueryContext(eglDisplay, eglContext, EGL_CONFIG_ID, &configId)) {
+            EGLint n = 0;
+            eglGetConfigs(eglDisplay, nullptr, 0, &n);
+            if (n > 0) {
+                std::vector<EGLConfig> configs(static_cast<size_t>(n));
+                eglGetConfigs(eglDisplay, configs.data(), n, &n);
+                for (EGLConfig c : configs) {
+                    EGLint id = 0;
+                    if (eglGetConfigAttrib(eglDisplay, c, EGL_CONFIG_ID, &id) && id == configId) {
+                        eglConfig = c;
+                        break;
+                    }
+                }
+            }
+        }
+        xr::GraphicsBindingEGLMNDX graphicsBinding{
+            reinterpret_cast<PFN_xrEglGetProcAddressMNDX>(&eglGetProcAddress),
+            eglDisplay,
+            eglConfig,
+            eglContext };
+        sci.next = &graphicsBinding;
+        session = instance.createSession(sci);
+        auto referenceSpaces = session.enumerateReferenceSpacesToVector();
+        space = session.createReferenceSpace(xr::ReferenceSpaceCreateInfo(xr::ReferenceSpaceType::Stage, xr::Posef()));
+        auto swapchainFormats = session.enumerateSwapchainFormatsToVector();
+        doneCurrent();
+        return;
+    }
+#endif
+
     //https://www.khronos.org/registry/OpenXR/specs/1.0/man/html/XrGraphicsBindingOpenGLXlibKHR.html
 #if defined XR_USE_PLATFORM_XLIB
 
@@ -395,15 +493,14 @@ void CoinXRWidget::prepareXrSession()
 
 #endif
 
-    xr::SessionCreateInfo sci{ {}, systemId };
     sci.next = &graphicsBinding;
     session = instance.createSession(sci);
 
-    auto referenceSpaces = session.enumerateReferenceSpaces();
-    //space = session.createReferenceSpace(xr::ReferenceSpaceCreateInfo{ xr::ReferenceSpaceType::Local }); //better for seated
-    space = session.createReferenceSpace(xr::ReferenceSpaceCreateInfo{ xr::ReferenceSpaceType::Stage }); //better for room-scale, origin in the middle of the floor
+    auto referenceSpaces = session.enumerateReferenceSpacesToVector();
+    //space = session.createReferenceSpace(xr::ReferenceSpaceCreateInfo(xr::ReferenceSpaceType::Local, xr::Posef())); //better for seated
+    space = session.createReferenceSpace(xr::ReferenceSpaceCreateInfo(xr::ReferenceSpaceType::Stage, xr::Posef())); //better for room-scale, origin in the middle of the floor
 
-    auto swapchainFormats = session.enumerateSwapchainFormats();
+    auto swapchainFormats = session.enumerateSwapchainFormatsToVector();
     doneCurrent();
 }
 void CoinXRWidget::prepareXrSwapchain()
@@ -417,7 +514,7 @@ void CoinXRWidget::prepareXrSwapchain()
         swapchainCreateInfo.width = m_nRenderWidth;
         swapchainCreateInfo.height = m_nRenderHeight;
         swapchain = session.createSwapchain(swapchainCreateInfo);
-        swapchainImages = swapchain.enumerateSwapchainImages<xr::SwapchainImageOpenGLKHR>();
+        swapchainImages = swapchain.enumerateSwapchainImagesToVector<xr::SwapchainImageOpenGLKHR>();
 
 }
 void CoinXRWidget::prepareXrCompositionLayers()
@@ -427,10 +524,10 @@ void CoinXRWidget::prepareXrCompositionLayers()
     projectionLayer.views = projectionLayerViews.data();
     layersPointers.push_back(&projectionLayer);
     // Finish setting up the layer submission
-    xr::for_each_side_index([&](uint32_t eyeIndex) {
+    for_each_side_index([&](uint32_t eyeIndex) {
         auto& layerView = projectionLayerViews[eyeIndex];
         layerView.subImage.swapchain = swapchain;
-        layerView.subImage.imageRect.extent = { static_cast<int32_t>(m_nRenderWidth) / 2, static_cast<int32_t>(m_nRenderHeight) };
+        layerView.subImage.imageRect.extent = xr::Extent2Di(static_cast<int32_t>(m_nRenderWidth) / 2, static_cast<int32_t>(m_nRenderHeight));
         if (eyeIndex == 1) {
             layerView.subImage.imageRect.offset.x = layerView.subImage.imageRect.extent.width;
         }
@@ -688,7 +785,7 @@ void CoinXRWidget::prepareScene()
 
     conMenuSep = new SoSeparator;
 
-    xr::for_each_side_index([&](uint32_t eyeIndex) {
+    for_each_side_index([&](uint32_t eyeIndex) {
         rootScene[eyeIndex] = new SoSeparator;
         cGrp[eyeIndex] = new SoGroup();
         sGrp[eyeIndex] = new SoGroup();
@@ -794,14 +891,14 @@ void CoinXRWidget::updateXrViews()
 {
     xr::ViewState vs;
     xr::ViewLocateInfo vi{ xr::ViewConfigurationType::PrimaryStereo, frameState.predictedDisplayTime, space };
-    eyeViewStates = session.locateViews(vi, &(vs.operator XrViewState&()));
-    xr::for_each_side_index([&](size_t eyeIndex) {
+    eyeViewStates = session.locateViewsToVector(vi, &(vs.operator XrViewState&()));
+    for_each_side_index([&](size_t eyeIndex) {
         const auto& viewState = eyeViewStates[eyeIndex];
 
         hmdrot = SbRotation(viewState.pose.orientation.x, viewState.pose.orientation.y, viewState.pose.orientation.z, viewState.pose.orientation.w);
         hmdpos = SbVec3f(viewState.pose.position.x, viewState.pose.position.y, viewState.pose.position.z); //get global position and orientation for both cameras
 
-        //Base::Console().Warning("Hmd location: %f %f %f\n",
+        //Base::Console().warning("Hmd location: %f %f %f\n",
          //                       hmdpos[0], hmdpos[1], hmdpos[2]);
 
         SoTransform *camTransform = new SoTransform();
@@ -839,7 +936,7 @@ void CoinXRWidget::updateXrControls()
     userRotSpeed = mXRi->getRotationSpeed();
     controlScheme = mXRi->getControlScheme();
 
-    const xr::ActiveActionSet activeActionSet {actionSet};
+    const xr::ActiveActionSet activeActionSet(actionSet, xr::Path());
 
     xr::ActionsSyncInfo syncInfo {};
     syncInfo.type = xr::StructureType::ActionsSyncInfo;
@@ -873,7 +970,7 @@ void CoinXRWidget::updateXrControls()
         spaceLocation[i].next = nullptr;
 
         handSpaces[i].locateSpace(space, frameState.predictedDisplayTime, spaceLocation[i]);
-        /*Base::Console().Warning("Hand pose %d: %f %f %f %f, %f %f %f\n", i,
+        /*Base::Console().warning("Hand pose %d: %f %f %f %f, %f %f %f\n", i,
                                 spaceLocation[i].pose.orientation.x, spaceLocation[i].pose.orientation.y,
                                 spaceLocation[i].pose.orientation.z, spaceLocation[i].pose.orientation.w,
                                 spaceLocation[i].pose.position.x, spaceLocation[i].pose.position.y,
@@ -908,14 +1005,14 @@ void CoinXRWidget::updateXrControls()
         session.getActionStateFloat(getInfo, yLeverValue[i]);
 
 
-        /*Base::Console().Warning("Stick %d: Xval %f Yval %f \n", i,
+        /*Base::Console().warning("Stick %d: Xval %f Yval %f \n", i,
                                 xLeverValue[i].currentState, yLeverValue[i].currentState);*/
 
         //triggers
         getInfo.action = grabAction;
         session.getActionStateFloat(getInfo, grabValue[i]);
 
-        /*Base::Console().Warning("Trigger %d: %f \n", i,
+        /*Base::Console().warning("Trigger %d: %f \n", i,
                                 grabValue[i].currentState);*/
 
         //scene transformations
@@ -1078,9 +1175,9 @@ void CoinXRWidget::updateXrGui()
 
 void CoinXRWidget::endXrFrame()
 {
-    xr::FrameEndInfo frameEndInfo{ frameState.predictedDisplayTime, xr::EnvironmentBlendMode::Opaque };
+    xr::FrameEndInfo frameEndInfo(frameState.predictedDisplayTime, xr::EnvironmentBlendMode::Opaque, 0, nullptr);
     if (frameState.shouldRender) {
-        xr::for_each_side_index([&](uint32_t eyeIndex) {
+        for_each_side_index([&](uint32_t eyeIndex) {
             auto& layerView = projectionLayerViews[eyeIndex];
             const auto& eyeView = eyeViewStates[eyeIndex];
             layerView.fov = eyeView.fov;
@@ -1096,7 +1193,7 @@ void CoinXRWidget::endXrFrame()
 void CoinXRWidget::quitRendering()
 {
     quit = true;
-    Base::Console().Warning("XR rendering stopped \n");
+    Base::Console().warning("XR rendering stopped \n");
 }
 
 #endif //BUILD_OPENXR
