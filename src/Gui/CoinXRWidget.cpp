@@ -35,6 +35,7 @@
 #include "PreCompiled.h"
 #include "CoinXRWidget.h"
 #include "VRSessionPy.h"
+#include "VRQtOverlay.h"
 
 #include "Base/Exception.h"
 #include <Base/Console.h>
@@ -58,6 +59,7 @@ void for_each_side_index(F&& f)
 
 CoinXRWidget::CoinXRWidget() : QOpenGLWidget()
 {
+    vrOverlay = new Gui::VRQtOverlay();
     uint32_t flatScale = 2;
     QSurfaceFormat format;
     format = this->format();
@@ -127,6 +129,12 @@ CoinXRWidget::~CoinXRWidget()
     }
     // GL objects were created in the offscreen XR context; destroy them there.
     makeXrCurrent();
+
+    if (vrOverlay) {
+        vrOverlay->releaseGL();
+        delete vrOverlay;
+        vrOverlay = nullptr;
+    }
 
     for_each_side_index([&](uint32_t eyeIndex) {
         rootScene[eyeIndex]->unref();
@@ -296,6 +304,9 @@ void CoinXRWidget::renderXrFrame()
     }
     makeXrCurrent();
     pollXrEvents();
+    if (vrOverlay) {
+        vrOverlay->renderPending();  // re-render visible Qt widgets into their FBOs (throttled)
+    }
     if (!quit && startXrFrame()) {
         updateXrViews();
         updateXrControls();
@@ -320,6 +331,9 @@ void CoinXRWidget::renderXrFrame()
             glEnable(GL_CULL_FACE);
             glEnable(GL_DEPTH_TEST);
             m_sceneManager->render();
+            if (vrOverlay) {
+                vrOverlay->drawEye(camera[0]);  // Qt widget overlays, depth-tested
+            }
             glDisable(GL_CULL_FACE);
             glDisable(GL_DEPTH_TEST);
             glClearDepth(1.0);
@@ -331,6 +345,9 @@ void CoinXRWidget::renderXrFrame()
             glEnable(GL_CULL_FACE);
             glEnable(GL_DEPTH_TEST);
             m_sceneManager->render();
+            if (vrOverlay) {
+                vrOverlay->drawEye(camera[1]);  // Qt widget overlays, depth-tested
+            }
             glDisable(GL_CULL_FACE);
             glDisable(GL_DEPTH_TEST);
             glClearDepth(1.0);

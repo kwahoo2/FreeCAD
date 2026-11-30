@@ -70,6 +70,13 @@ public:
     Py::Object rayPick(const Py::Tuple&);           // rayPick(origin, direction) -> {'point': (x,y,z)} or None
     Py::Object guiRoot(const Py::Tuple&);           // guiRoot() -> pivy SoSeparator for VR menus/GUI, or None
     Py::Object setControllerGizmosVisible(const Py::Tuple&); // setControllerGizmosVisible(bool)
+    Py::Object overlayDockNames(const Py::Tuple&);   // overlayDockNames() -> [str]
+    Py::Object overlayAdd(const Py::Tuple&);         // overlayAdd(name) -> index
+    Py::Object overlayRemove(const Py::Tuple&);      // overlayRemove(index)
+    Py::Object overlayClear(const Py::Tuple&);       // overlayClear()
+    Py::Object overlaySetVisible(const Py::Tuple&);  // overlaySetVisible(index, bool)
+    Py::Object overlaySetPose(const Py::Tuple&);     // overlaySetPose(index, pos, quat, w, h)
+    Py::Object overlayPick(const Py::Tuple&);        // overlayPick(index, origin, dir) -> {'uv':..,'point':..} or None
 
     // Called by CoinXRWidget when input edge events are detected (GIL must be held by caller).
     // Broadcasts (name, hand) to registered handlers in priority order (higher first).

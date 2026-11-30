@@ -190,6 +190,10 @@ def _process_menu_selection(widget):
         if interaction._geo_prev is not None:
             interaction._geo_prev.toggle_working_plane()
         _con_menu.toggle_plane_button.select(False)
+    elif name == "toggle_overlay_button":
+        import qtwidgets
+        qtwidgets.toggle_all()
+        _con_menu.toggle_overlay_button.select(False)
     elif name == "close_button":
         _con_menu.hide_menu()
         locomotion.set_menu_visible(False)

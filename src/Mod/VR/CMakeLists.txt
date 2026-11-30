@@ -11,6 +11,7 @@ set(VR_Scripts
     interaction.py
     docinteraction.py
     preview.py
+    qtwidgets.py
 )
 
 # controller models (Inventor format), copied to the build tree like CAM's

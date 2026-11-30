@@ -128,6 +128,8 @@
 #include <Inventor/actions/SoRayPickAction.h>
 #include <Inventor/SoPickedPoint.h>
 
+namespace Gui { class VRQtOverlay; }
+
 //QOpenGLWidget is a modern replacement for QGLWidget, it performs offscreen rendering
 class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
 {
@@ -183,6 +185,12 @@ class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
     QOpenGLContext* xrContext = nullptr;
     QOffscreenSurface* offsSurface = nullptr;
     QTimer* xrTimer = nullptr;
+    Gui::VRQtOverlay* vrOverlay = nullptr;  // Qt dock widgets rendered to textures in the XR scene
+
+public:
+    Gui::VRQtOverlay* vrOverlayPtr() { return vrOverlay; }
+
+private:
     GLuint fboMsaa{ 0 };        // multisampled color+depth render target
     GLuint rboColorMsaa{ 0 };
     GLuint rboDepthStencilMsaa{ 0 };

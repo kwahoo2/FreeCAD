@@ -36,6 +36,17 @@ OpenXR render-model extensions (`XR_EXT_interaction_render_model`,
 controller models, but Monado does not implement them and Coin cannot parse
 glTF directly, so the bundled `.iv` models are used.
 
+## Qt widget overlays
+
+`qtwidgets.py` shows dock widgets ("Tree view", "Tasks") as overlays glued to
+the primary controller. The rendering itself is done in C++
+(`src/Gui/VRQtOverlay.cpp`, `Gui.VR.overlay*`): the widget is rasterized with
+`QPainter` on a `QOpenGLPaintDevice` straight into an FBO (throttled to ~10 Hz,
+only while visible — no QImage/SoSFImage round trip) and drawn as a posed,
+depth-tested quad per eye in the XR frame. Picking is a ray-quad intersection
+(`Gui.VR.overlayPick`); clicks are projected back into Qt mouse events in
+Python. Toggled with the "Toggle Overlay" menu button.
+
 ## Reading controller state
 
 ```python

@@ -65,10 +65,12 @@ def _start_internal_logic():
     import menus
     import controllers
     import interaction
+    import qtwidgets
     locomotion.start_watcher()
     interaction.start_watcher()
     menus.start_watcher()
     controllers.start_watcher()
+    qtwidgets.start_watcher()
 
 
 _start_internal_logic()

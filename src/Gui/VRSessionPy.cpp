@@ -19,6 +19,7 @@
 
 #include "VRSessionPy.h"
 #include "CoinXRWidget.h"
+#include "VRQtOverlay.h"
 #include "View3DInventorXRViewer.h"
 
 #include <Base/Interpreter.h>
@@ -153,6 +154,58 @@ void VRSessionPy::init_type()
         "\\n"
         "Root node of the VR GUI layer (menus, picking ray, labels) in the XR scene.\\n"
         "Mod/VR attaches its menu scenegraphs here. None when VR is off.");
+
+    add_varargs_method(
+        "overlayDockNames",
+        &VRSessionPy::overlayDockNames,
+        "overlayDockNames() -> list of str\\n"
+        "--\\n"
+        "\\n"
+        "Object names of the main window's dock widgets (e.g. 'Tree view', 'Tasks')\\n"
+        "that can be shown as overlays in the XR scene.");
+
+    add_varargs_method(
+        "overlayAdd",
+        &VRSessionPy::overlayAdd,
+        "overlayAdd(objectName) -> int\\n"
+        "--\\n"
+        "\\n"
+        "Attach a dock widget as an XR overlay (rendered to a texture in C++ and drawn\\n"
+        "as a posed quad). Returns the overlay index or -1 if not found.");
+
+    add_varargs_method(
+        "overlayRemove",
+        &VRSessionPy::overlayRemove,
+        "overlayRemove(index)\\n--\\n\\nRemove an overlay added with overlayAdd().");
+
+    add_varargs_method(
+        "overlayClear",
+        &VRSessionPy::overlayClear,
+        "overlayClear()\\n--\\n\\nRemove all overlays.");
+
+    add_varargs_method(
+        "overlaySetVisible",
+        &VRSessionPy::overlaySetVisible,
+        "overlaySetVisible(index, visible)\\n--\\n\\nShow/hide an overlay quad.");
+
+    add_varargs_method(
+        "overlaySetPose",
+        &VRSessionPy::overlaySetPose,
+        "overlaySetPose(index, position, orientation, width, height)\\n"
+        "--\\n"
+        "\\n"
+        "Pose of the overlay quad in scene space: position (x,y,z), orientation\\n"
+        "quaternion (x,y,z,w), width/height in meters.");
+
+    add_varargs_method(
+        "overlayPick",
+        &VRSessionPy::overlayPick,
+        "overlayPick(index, origin, direction) -> dict or None\\n"
+        "--\\n"
+        "\\n"
+        "Ray-quad intersection with an overlay. Returns {'uv': (u, v), 'point': (x,y,z)}\\n"
+        "with u/v in Qt orientation (v from top, ready for widget pixel mapping),\\n"
+        "or None. origin/direction in scene space.");
 
     add_varargs_method(
         "rayPick",
@@ -440,6 +493,143 @@ Py::Object VRSessionPy::setControllerGizmosVisible(const Py::Tuple& args)
     }
     w->vrSetGizmoVisible(args[0].isTrue());
     return Py::None();
+}
+
+static VRQtOverlay* activeOverlay()
+{
+    CoinXRWidget* w = activeVrWidget();
+    return w ? w->vrOverlayPtr() : nullptr;
+}
+
+Py::Object VRSessionPy::overlayDockNames(const Py::Tuple&)
+{
+    Py::List list;
+    VRQtOverlay* ov = activeOverlay();
+    if (ov) {
+        for (const QString& n : ov->dockNames()) {
+            list.append(Py::String(n.toStdString()));
+        }
+    }
+    return list;
+}
+
+Py::Object VRSessionPy::overlayAdd(const Py::Tuple& args)
+{
+    if (args.size() != 1) {
+        throw Py::ValueError("overlayAdd(objectName) expected");
+    }
+    VRQtOverlay* ov = activeOverlay();
+    if (!ov) {
+        return Py::Int(-1);
+    }
+    const std::string name = static_cast<std::string>(Py::String(args[0]));
+    return Py::Int(ov->add(QString::fromStdString(name)));
+}
+
+Py::Object VRSessionPy::overlayRemove(const Py::Tuple& args)
+{
+    VRQtOverlay* ov = activeOverlay();
+    if (ov && args.size() == 1) {
+        ov->remove(pyToInt(args[0], "index"));
+    }
+    return Py::None();
+}
+
+Py::Object VRSessionPy::overlayClear(const Py::Tuple&)
+{
+    VRQtOverlay* ov = activeOverlay();
+    if (ov) {
+        ov->clear();
+    }
+    return Py::None();
+}
+
+Py::Object VRSessionPy::overlaySetVisible(const Py::Tuple& args)
+{
+    if (args.size() != 2) {
+        throw Py::ValueError("overlaySetVisible(index, visible) expected");
+    }
+    VRQtOverlay* ov = activeOverlay();
+    if (ov) {
+        ov->setVisible(pyToInt(args[0], "index"), args[1].isTrue());
+    }
+    return Py::None();
+}
+
+Py::Object VRSessionPy::overlaySetPose(const Py::Tuple& args)
+{
+    if (args.size() != 5) {
+        throw Py::ValueError("overlaySetPose(index, position, orientation, width, height) expected");
+    }
+    VRQtOverlay* ov = activeOverlay();
+    if (!ov) {
+        return Py::None();
+    }
+    auto asVec3 = [](const Py::Object& o) {
+        Py::Sequence s(o);
+        if (s.size() != 3) {
+            throw Py::ValueError("expected an (x, y, z) sequence");
+        }
+        auto asFloat = [](const Py::Object& v) {
+            PyObject* p = v.ptr();
+            if (PyFloat_Check(p)) return static_cast<float>(PyFloat_AsDouble(p));
+            if (PyLong_Check(p)) return static_cast<float>(PyLong_AsLong(p));
+            throw Py::TypeError("expected numbers");
+        };
+        return SbVec3f(asFloat(s[0]), asFloat(s[1]), asFloat(s[2]));
+    };
+    auto asFloat = [](const Py::Object& v) {
+        PyObject* p = v.ptr();
+        if (PyFloat_Check(p)) return static_cast<float>(PyFloat_AsDouble(p));
+        if (PyLong_Check(p)) return static_cast<float>(PyLong_AsLong(p));
+        throw Py::TypeError("expected numbers");
+    };
+    SbVec3f pos = asVec3(args[1]);
+    Py::Sequence q(args[2]);
+    if (q.size() != 4) {
+        throw Py::ValueError("orientation must be a quaternion (x, y, z, w)");
+    }
+    SbRotation rot(asFloat(q[0]), asFloat(q[1]), asFloat(q[2]), asFloat(q[3]));
+    ov->setPose(pyToInt(args[0], "index"), pos, rot, asFloat(args[3]), asFloat(args[4]));
+    return Py::None();
+}
+
+Py::Object VRSessionPy::overlayPick(const Py::Tuple& args)
+{
+    if (args.size() != 3) {
+        throw Py::ValueError("overlayPick(index, origin, direction) expected");
+    }
+    VRQtOverlay* ov = activeOverlay();
+    if (!ov) {
+        return Py::None();
+    }
+    auto asVec3 = [](const Py::Object& o) {
+        Py::Sequence s(o);
+        if (s.size() != 3) {
+            throw Py::ValueError("expected an (x, y, z) sequence");
+        }
+        auto asFloat = [](const Py::Object& v) {
+            PyObject* p = v.ptr();
+            if (PyFloat_Check(p)) return static_cast<float>(PyFloat_AsDouble(p));
+            if (PyLong_Check(p)) return static_cast<float>(PyLong_AsLong(p));
+            throw Py::TypeError("expected numbers");
+        };
+        return SbVec3f(asFloat(s[0]), asFloat(s[1]), asFloat(s[2]));
+    };
+    SbVec3f origin = asVec3(args[1]);
+    SbVec3f dir = asVec3(args[2]);
+    float u, v;
+    SbVec3f point;
+    if (!ov->pick(pyToInt(args[0], "index"), origin, dir, u, v, point)) {
+        return Py::None();
+    }
+    Py::Dict dict;
+    Py::Tuple uv(2);
+    uv.setItem(0, Py::Float(u));
+    uv.setItem(1, Py::Float(v));
+    dict.setItem("uv", uv);
+    dict.setItem("point", vec3ToTuple(point));
+    return dict;
 }
 
 Py::Object VRSessionPy::guiRoot(const Py::Tuple&)

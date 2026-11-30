@@ -342,6 +342,12 @@ class mainCoinMenu(coinMenu):
         self.widget_list.append(self.pick_drag_button)
 
         # no radio group
+        self.toggle_overlay_button = buttonWidget(
+            "toggle_overlay_button", "Toggle Overlay", 0, 0.2)
+        self.toggle_overlay_button.set_location(
+            SbVec3f(0.5, 0.1, -0.3), SbRotation())
+        self.widget_list.append(self.toggle_overlay_button)
+
         self.toggle_plane_button = buttonWidget(
             "toggle_plane_button", "Toggle Plane", 0, 0.2)
         self.toggle_plane_button.set_location(
