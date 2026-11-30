@@ -1380,12 +1380,13 @@ void CoinXRWidget::vrSetGizmoVisible(bool visible)
     }
 }
 
-bool CoinXRWidget::vrRayPick(const SbVec3f& origin, const SbVec3f& direction, SbVec3f& hitPoint)
+bool CoinXRWidget::vrRayPick(const SbVec3f& origin, const SbVec3f& direction, SbVec3f& hitPoint,
+                             SbVec3f& hitNormal)
 {
     // Pure scene query used by the Python-side interaction logic (Mod/VR), e.g. teleport
-    // picking. The ray is given in scene (document) space -- the same space in which the
-    // controller gizmos (conTrans/conRotat) are placed -- and the returned hit point is
-    // in that space too.
+    // picking or working-plane placement. The ray is given in scene (document) space --
+    // the same space in which the controller gizmos (conTrans/conRotat) are placed --
+    // and the returned hit point/normal are in that space too.
     std::lock_guard<std::mutex> lock(vrMutex);
     SoRayPickAction pickAction(vpReg);
     pickAction.setRay(origin, direction, nearPlane, farPlane);
@@ -1395,6 +1396,7 @@ bool CoinXRWidget::vrRayPick(const SbVec3f& origin, const SbVec3f& direction, Sb
         return false;
     }
     hitPoint = pickedPoint->getPoint();
+    hitNormal = pickedPoint->getNormal();
     return true;
 }
 

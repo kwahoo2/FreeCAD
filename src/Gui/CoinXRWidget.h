@@ -282,7 +282,8 @@ public:
     // Pure query for Python-side interaction logic (teleport picking etc. in Mod/VR):
     // casts a ray through the world scene (wSep, which includes worldTransform) and
     // returns true with hitPoint set to the closest intersection, in world space.
-    bool vrRayPick(const SbVec3f& origin, const SbVec3f& direction, SbVec3f& hitPoint);
+    bool vrRayPick(const SbVec3f& origin, const SbVec3f& direction, SbVec3f& hitPoint,
+                   SbVec3f& hitNormal);
     // GUI root separator (VR menus, ray visuals, labels) to be filled from Python
     // (Mod/VR) and exposed as Gui.VR.guiRoot(); nullptr when VR is off.
     SoSeparator* vrGuiRoot() { return xrSessionStarted ? conMenuSep : nullptr; }

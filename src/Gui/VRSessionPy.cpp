@@ -161,7 +161,8 @@ void VRSessionPy::init_type()
         "--\\n"
         "\\n"
         "Cast a ray through the 3D scene and return the closest hit as\\n"
-        "{'point': (x, y, z)}, or None if the ray hits nothing. origin and direction\\n"
+        "{'point': (x, y, z), 'normal': (x, y, z)}, or None if the ray hits nothing.\\n"
+        "origin and direction\\n"
         "are (x, y, z) sequences in scene (document) space -- the same space as the\\n"
         "controller gizmo poses. Used by the Mod/VR teleport logic; user scripts may\\n"
         "use it for their own picking.");
@@ -489,12 +490,13 @@ Py::Object VRSessionPy::rayPick(const Py::Tuple& args)
         throw Py::ValueError("direction must be a non-zero vector");
     }
     direction.normalize();
-    SbVec3f hit;
-    if (!w->vrRayPick(origin, direction, hit)) {
+    SbVec3f hit, normal;
+    if (!w->vrRayPick(origin, direction, hit, normal)) {
         return Py::None();
     }
     Py::Dict dict;
     dict.setItem("point", vec3ToTuple(hit));
+    dict.setItem("normal", vec3ToTuple(normal));
     return dict;
 }
 

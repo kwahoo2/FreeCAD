@@ -64,7 +64,9 @@ def _start_internal_logic():
     import locomotion
     import menus
     import controllers
+    import interaction
     locomotion.start_watcher()
+    interaction.start_watcher()
     menus.start_watcher()
     controllers.start_watcher()
 

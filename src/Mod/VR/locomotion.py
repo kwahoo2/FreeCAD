@@ -16,10 +16,8 @@ Movement ("free" scheme, as in the old C++ implementation):
     Z axis (push the world away / pull it closer)
   - secondary controller stick: rotate the world around the secondary
     controller position
-Teleport:
-  - trigger_released on the secondary controller casts a ray from the
-    controller along its -Z axis (Gui.VR.rayPick) and moves the world so
-    the head lands on the hit point.
+Interaction with the document (teleport, selection, dragging, builders,
+working plane) lives in interaction.py.
 
 The handlers register with INTERNAL_PRIORITY so user scripts (priority 0
 by default) can steal events from the internal logic.
@@ -231,58 +229,14 @@ def _move_tick():
         _apply_world_transform(world)
 
 
-def _controller_scene_ray(hand):
-    """Ray (origin, direction) of a controller in scene (document) space.
-
-    The controller gizmo sits at M_gizmo = M_local * M_world in the scene
-    (SoTransform::combineLeft semantics), and the picking ray goes along the
-    gizmo's -Z axis.
-    """
-    state = Gui.VR.controllerState(hand)
-    world = _world_placement()
-    r_local = _quat_to_rotation(state["orientation"])
-    t_local = App.Vector(*state["position"])
-    origin = t_local + r_local.multVec(world.Base)
-    r_gizmo = r_local.multiply(world.Rotation)
-    direction = r_gizmo.multVec(App.Vector(0, 0, -1))
-    return origin, direction
-
-
-def _on_trigger_released(name, hand):
-    """Teleport: on trigger release, move the head to the picked point."""
-    if hand != SECONDARY_HAND:
-        return False
-    origin, direction = _controller_scene_ray(hand)
-    hit = Gui.VR.rayPick(
-        (origin.x, origin.y, origin.z), (direction.x, direction.y, direction.z))
-    if not hit:
-        return False  # nothing picked: do not steal the event
-    point = hit["point"]
-
-    # camera position in scene space: M_cam = M_hmd * M_world
-    head = Gui.VR.headPose()
-    r_hmd = _quat_to_rotation(head["orientation"])
-    t_hmd = App.Vector(*head["position"])
-    world = _world_placement()
-    cam = t_hmd + r_hmd.multVec(world.Base)
-
-    # keep the head height: target y is the stage-space head height
-    t_teleport = App.Vector(point[0], point[1], point[2]) - cam \
-        + App.Vector(0, head["position"][1], 0)
-    # worldTransform->combineRight(teleportTransf)
-    new_world = world.multiply(App.Placement(t_teleport, App.Rotation()))
-    _apply_world_transform(new_world)
-    return True  # teleport consumed the trigger_released event
-
-
 def _start():
+    # NB: teleport and all secondary-hand interaction live in interaction.py;
+    # this module only does stick-driven movement
     global _timer, _last_tick, _started
     if _started:
         return
     _started = True
     _last_tick = time.monotonic()
-    Gui.VR.addEventHandler(
-        _on_trigger_released, event="trigger_released", priority=INTERNAL_PRIORITY)
     _timer = QTimer()
     _timer.setInterval(20)  # 50 Hz movement updates
     _timer.timeout.connect(_move_tick)
@@ -297,10 +251,6 @@ def _stop():
     if _timer is not None:
         _timer.stop()
         _timer = None
-    try:
-        Gui.VR.removeEventHandler(_on_trigger_released)
-    except ValueError:
-        pass
 
 
 def _watch():

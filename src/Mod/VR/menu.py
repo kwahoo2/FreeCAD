@@ -304,18 +304,108 @@ class mainCoinMenu(coinMenu):
             SbVec3f(0.0, 0.2, -0.3), SbRotation())
         self.widget_list.append(self.rot_speed_slider)
 
-        # button in radio group 2
+        # buttons in radio group 2 (interaction modes of the secondary hand)
         self.teleport_mode_button = buttonWidget(
             "teleport_mode_button", "Teleport Mode", 2, 0.2)
         self.teleport_mode_button.set_location(
             SbVec3f(0.25, 0.1, -0.3), SbRotation())
         self.widget_list.append(self.teleport_mode_button)
 
+        self.line_builder_button = buttonWidget(
+            "line_builder_button", "Line Builder", 2, 0.2)
+        self.line_builder_button.set_location(
+            SbVec3f(0.25, 0.05, -0.3), SbRotation())
+        self.widget_list.append(self.line_builder_button)
+
+        self.cube_builder_button = buttonWidget(
+            "cube_builder_button", "Cube Builder", 2, 0.2)
+        self.cube_builder_button.set_location(
+            SbVec3f(0.25, 0.0, -0.3), SbRotation())
+        self.widget_list.append(self.cube_builder_button)
+
+        self.working_plane_button = buttonWidget(
+            "working_plane_button", "Working Plane", 2, 0.2)
+        self.working_plane_button.set_location(
+            SbVec3f(0.5, 0.05, -0.3), SbRotation())
+        self.widget_list.append(self.working_plane_button)
+
+        self.pick_sel_button = buttonWidget(
+            "pick_sel_button", "Selection Mode", 2, 0.2)
+        self.pick_sel_button.set_location(
+            SbVec3f(0.25, -0.05, -0.3), SbRotation())
+        self.widget_list.append(self.pick_sel_button)
+
+        self.pick_drag_button = buttonWidget(
+            "pick_drag_button", "Dragging Mode", 2, 0.2)
+        self.pick_drag_button.set_location(
+            SbVec3f(0.25, -0.1, -0.3), SbRotation())
+        self.widget_list.append(self.pick_drag_button)
+
+        # no radio group
+        self.toggle_plane_button = buttonWidget(
+            "toggle_plane_button", "Toggle Plane", 0, 0.2)
+        self.toggle_plane_button.set_location(
+            SbVec3f(0.5, 0.0, -0.3), SbRotation())
+        self.widget_list.append(self.toggle_plane_button)
+
         self.close_button = buttonWidget("close_button", "Close menu", 0, 0.2)
         self.close_button.set_location(
-            SbVec3f(0.25, 0.05, -0.3), SbRotation())
+            SbVec3f(0.5, -0.05, -0.3), SbRotation())
         self.widget_list.append(self.close_button)
 
         # add Coin3D representation of every widget
+        for w in self.widget_list:
+            self.menu_node.addChild(w.get_scenegraph())
+
+
+# this is the menu for editing objects (shown in SELECT_MODE)
+
+
+class editCoinMenu(coinMenu):
+    def __init__(self, visible=False):
+        super().__init__(visible)
+
+        self.del_obj_button = buttonWidget(
+            "del_obj_button", "Delete object", 0, 0.2)
+        # set location relative to menu location
+        self.del_obj_button.set_location(
+            SbVec3f(-0.05, 0.1, -0.3), SbRotation())
+        self.widget_list.append(self.del_obj_button)
+
+        self.new_body_button = buttonWidget(
+            "new_body_button", "Create a body", 0, 0.2)
+        self.new_body_button.set_location(
+            SbVec3f(0.45, 0.1, -0.3), SbRotation())
+        self.widget_list.append(self.new_body_button)
+
+        self.close_button = buttonWidget("close_button", "Close menu", 0, 0.2)
+        self.close_button.set_location(
+            SbVec3f(-0.05, 0.15, -0.3), SbRotation())
+        self.widget_list.append(self.close_button)
+
+        # buttons in radio group 1
+        self.pad_button = buttonWidget("pad_button", "Pad", 1)
+        self.pad_button.set_location(
+            SbVec3f(0.15, 0.1, -0.3), SbRotation())
+        self.widget_list.append(self.pad_button)
+
+        self.pocket_button = buttonWidget("pocket_button", "Pocket", 1)
+        self.pocket_button.set_location(
+            SbVec3f(0.25, 0.1, -0.3), SbRotation())
+        self.widget_list.append(self.pocket_button)
+
+        # no radio group
+        self.toggle_body_vis_button = buttonWidget(
+            "toggle_body_vis_button", "Toggle Body Vis", 0, 0.2)
+        self.toggle_body_vis_button.set_location(
+            SbVec3f(0.45, 0.15, -0.3), SbRotation())
+        self.widget_list.append(self.toggle_body_vis_button)
+
+        self.deselect_body_button = buttonWidget(
+            "deselect_body_button", "Deselect Body", 0, 0.2)
+        self.deselect_body_button.set_location(
+            SbVec3f(0.45, 0.05, -0.3), SbRotation())
+        self.widget_list.append(self.deselect_body_button)
+
         for w in self.widget_list:
             self.menu_node.addChild(w.get_scenegraph())

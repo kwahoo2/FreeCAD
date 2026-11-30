@@ -5,15 +5,18 @@
 """VR menu system glue for the built-in VR mode (Mod/VR).
 
 Ported from freecad-xr-workbench (commonXR.py check_menu_selection /
-process_menu_selection + controllerXR picking ray). The menu scenegraph is
-attached to the GUI root of the XR scene (Gui.VR.guiRoot()) and is operated
-with the primary (left) controller trigger:
+process_menu_selection). The main menu scenegraph is attached to the GUI root
+of the XR scene (Gui.VR.guiRoot()) and is operated with the primary (left)
+controller trigger:
 
   - trigger_pressed on the primary hand: show the menu at the controller
     pose and show the picking ray
   - while the trigger is held: the ray visually tracks the hovered widget
   - trigger_released: pick the widget under the ray and process it, then
     hide the ray and the menu (after a short delay)
+
+The edit menu (document interaction actions, see interaction.py SELECT_MODE)
+is created here and handed over to interaction.py.
 
 All of this goes through the Gui.VR event handlers at INTERNAL_PRIORITY, so
 user scripts (default priority 0) can steal any of these events.
@@ -27,16 +30,14 @@ try:
 except ImportError:  # Qt5 fallback
     from PySide2.QtCore import QTimer
 
-from pivy.coin import (SoSeparator, SoSwitch, SO_SWITCH_ALL, SO_SWITCH_NONE,
-                       SoVertexProperty, SoLineSet, SoBaseColor, SoSphere,
-                       SoTranslation, SbVec3f, SbVec4f, SbRotation,
-                       SoRayPickAction, SbViewportRegion)
+from pivy.coin import SbVec3f, SbRotation, SoRayPickAction, SbViewportRegion
 
 import menu as menuCoin
 import locomotion
+import interaction
+from interaction import pickingRay
 
 PRIMARY_HAND = locomotion.PRIMARY_HAND
-SECONDARY_HAND = locomotion.SECONDARY_HAND
 INTERNAL_PRIORITY = locomotion.INTERNAL_PRIORITY
 
 NEAR_PLANE = 0.01
@@ -50,62 +51,13 @@ def _prefs():
     return App.ParamGet(PREF_PATH)
 
 
-# --- picking ray visual (ported from controllerXR.add_picking_ray) ----------
-
-class pickingRay:
-    def __init__(self):
-        self.ray_node = SoSwitch()
-        self.ray_node.whichChild = SO_SWITCH_NONE
-        ray_sep = SoSeparator()
-        self.ray_vtxs = SoVertexProperty()
-        self.ray_vtxs.vertex.set1Value(0, 0, 0, 0)
-        self.ray_vtxs.vertex.set1Value(1, 0, 0, 1)
-        ray_line = SoLineSet()
-        ray_line.vertexProperty = self.ray_vtxs
-        self.ray_color = SoBaseColor()
-        self.ray_color.rgb.setValue(1, 0, 0)
-        ray_sep.addChild(self.ray_color)
-        ray_sep.addChild(ray_line)
-        self.sph_trans = SoTranslation()
-        self.sph_trans.translation.setValue(0, 0, 0)
-        self.sph_node = SoSwitch()
-        self.sph_node.whichChild = SO_SWITCH_NONE
-        self.sph_node.addChild(self.sph_trans)
-        ray_sph = SoSphere()
-        ray_sph.radius.setValue(0.02)
-        self.sph_node.addChild(ray_sph)
-        ray_sep.addChild(self.sph_node)
-        self.ray_node.addChild(ray_sep)
-
-    def get_scenegraph(self):
-        return self.ray_node
-
-    def show(self):
-        self.ray_node.whichChild = SO_SWITCH_ALL
-
-    def hide(self):
-        self.ray_node.whichChild = SO_SWITCH_NONE
-
-    def update(self, start, direction, end=None):
-        """Update the ray line; if end is given, show the hit sphere there."""
-        self.ray_node.whichChild = SO_SWITCH_ALL
-        end_vec = end if end is not None else start + direction
-        self.ray_vtxs.vertex.set1Value(0, start)
-        self.ray_vtxs.vertex.set1Value(1, end_vec)
-        if end is not None:
-            self.sph_node.whichChild = SO_SWITCH_ALL
-            self.sph_trans.translation.setValue(end)
-        else:
-            self.sph_node.whichChild = SO_SWITCH_NONE
-
-
 # --- menu controller ---------------------------------------------------------
 
 _con_menu = None       # menuCoin.mainCoinMenu
-_ray = None            # pickingRay
-_status_label = None   # menuCoin.labelWidget glued to the secondary hand
+_edit_menu = None      # menuCoin.editCoinMenu
+_ray = None            # interaction.pickingRay for the primary hand
 _tick_timer = None
-_hide_timer = None     # single shot, hides the menu after a selection
+_hide_timer = None     # single shot, hides the main menu after a selection
 _watcher = None
 _started = False
 _gui_root = None
@@ -113,23 +65,6 @@ _gui_root = None
 
 def menu_visible():
     return _con_menu is not None and not _con_menu.is_hidden()
-
-
-def _controller_scene_pose(hand):
-    """(position, rotation) of a controller in scene space (gizmo pose)."""
-    state = Gui.VR.controllerState(hand)
-    world = locomotion._world_placement()
-    r_local = locomotion._quat_to_rotation(state["orientation"])
-    t_local = App.Vector(*state["position"])
-    pos = t_local + r_local.multVec(world.Base)
-    rot = r_local.multiply(world.Rotation)
-    return pos, rot
-
-
-def _ray_from_controller(hand):
-    pos, rot = _controller_scene_pose(hand)
-    direction = rot.multVec(App.Vector(0, 0, -1))
-    return pos, direction
 
 
 def _pick(separator, start, direction):
@@ -154,13 +89,16 @@ def _on_trigger_pressed(name, hand):
     # menus are independent from controller gizmos; the location stays
     # after showing the menu until it is hidden and shown again
     if _con_menu.is_hidden():
-        pos, rot = _controller_scene_pose(hand)
-        _con_menu.update_location(SbVec3f(pos.x, pos.y, pos.z), SbRotation(rot.Q))
+        pose = interaction.controller_scene_pose(hand)
+        if pose is not None:
+            pos, rot = pose
+            _con_menu.update_location(SbVec3f(pos.x, pos.y, pos.z), SbRotation(rot.Q))
     if _hide_timer is not None:
         _hide_timer.stop()
     _con_menu.show_menu()
     locomotion.set_menu_visible(True)
     _ray.show()
+    interaction.notify_menu_opened()
     return True  # consume: the primary trigger is dedicated to the menu
 
 
@@ -169,14 +107,15 @@ def _on_trigger_released(name, hand):
         return False
     if _con_menu.is_hidden():
         return True  # no menu open: nothing to pick, still consume the event
-    start, direction = _ray_from_controller(hand)
-    picked, tail, tex, point = _pick(_con_menu.get_menu_scenegraph(), start, direction)
-    if picked is not None:
-        widget = _con_menu.find_picked_widget(tail, tex)
-        _process_menu_selection(widget)
-        _ray.update(start, direction, SbVec3f(*point))
-    else:
-        _ray.update(start, direction)
+    origin, direction = interaction.ray_from_controller(hand)
+    if origin is not None:
+        picked, tail, tex, point = _pick(_con_menu.get_menu_scenegraph(), origin, direction)
+        if picked is not None:
+            widget = _con_menu.find_picked_widget(tail, tex)
+            _process_menu_selection(widget)
+            _ray.update(origin, direction, SbVec3f(*point))
+        else:
+            _ray.update(origin, direction)
     _ray.hide()
     # hide delay allows the user to see what they have chosen
     _hide_timer.start(2000)
@@ -191,17 +130,14 @@ def _tick():
     if menu_visible():
         state = Gui.VR.controllerState(PRIMARY_HAND)
         if state and state["actions"].get("trigger", 0.0) >= 0.5:
-            start, direction = _ray_from_controller(PRIMARY_HAND)
-            picked, tail, tex, point = _pick(_con_menu.get_menu_scenegraph(), start, direction)
-            if picked is not None:
-                _ray.update(start, direction, SbVec3f(*point))
-            else:
-                _ray.update(start, direction)
-        # keep the status label glued to the secondary controller
-        if _status_label is not None:
-            pos, rot = _controller_scene_pose(SECONDARY_HAND)
-            _status_label.set_location(
-                SbVec3f(pos.x - 0.1, pos.y, pos.z), SbRotation(rot.Q))
+            origin, direction = interaction.ray_from_controller(PRIMARY_HAND)
+            if origin is not None:
+                picked, tail, tex, point = _pick(
+                    _con_menu.get_menu_scenegraph(), origin, direction)
+                if picked is not None:
+                    _ray.update(origin, direction, SbVec3f(*point))
+                else:
+                    _ray.update(origin, direction)
 
 
 def _process_menu_selection(widget):
@@ -227,7 +163,33 @@ def _process_menu_selection(widget):
         locomotion.user_rot_speed = widget.value
         prefs.SetInt("RotationalSpeed", round(widget.value * 100))
     elif name == "teleport_mode_button":
-        _status_label.set_text("Pick teleport destination")
+        interaction.set_mode(interaction.InteractMode.TELEPORT)
+        interaction.set_status("Pick teleport destination")
+    elif name == "line_builder_button":
+        interaction.set_mode(interaction.InteractMode.LINE_BUILDER)
+        docInter = __import__("docinteraction")
+        docInter.set_mode(docInter.BuilderMode.LINE_BUILDER)
+        interaction.set_status("Line/Face builder")
+    elif name == "cube_builder_button":
+        interaction.set_mode(interaction.InteractMode.CUBE_BUILDER)
+        docInter = __import__("docinteraction")
+        docInter.set_mode(docInter.BuilderMode.CUBE_BUILDER)
+        interaction.set_status("Click and drag for Cube building")
+    elif name == "working_plane_button":
+        interaction.set_mode(interaction.InteractMode.WORKING_PLANE)
+        interaction.set_status("Set working plane")
+        if interaction._geo_prev is not None:
+            interaction._geo_prev.show_working_plane()
+    elif name == "pick_sel_button":
+        interaction.set_mode(interaction.InteractMode.SELECT_MODE)
+        interaction.set_status("Select/Edit mode")
+    elif name == "pick_drag_button":
+        interaction.set_mode(interaction.InteractMode.DRAG_MODE)
+        interaction.set_status("Pick element for dragging")
+    elif name == "toggle_plane_button":
+        if interaction._geo_prev is not None:
+            interaction._geo_prev.toggle_working_plane()
+        _con_menu.toggle_plane_button.select(False)
     elif name == "close_button":
         _con_menu.hide_menu()
         locomotion.set_menu_visible(False)
@@ -251,7 +213,7 @@ def _read_preferences():
 
 
 def _start():
-    global _con_menu, _ray, _status_label, _tick_timer, _hide_timer, _started, _gui_root
+    global _con_menu, _edit_menu, _ray, _tick_timer, _hide_timer, _started, _gui_root
     if _started:
         return
     root = Gui.VR.guiRoot()
@@ -263,12 +225,12 @@ def _start():
     _con_menu = menuCoin.mainCoinMenu()
     root.addChild(_con_menu.get_menu_scenegraph())
 
+    _edit_menu = menuCoin.editCoinMenu()
+    root.addChild(_edit_menu.get_menu_scenegraph())
+    interaction.attach_edit_menu(_edit_menu)
+
     _ray = pickingRay()
     root.addChild(_ray.get_scenegraph())
-
-    _status_label = menuCoin.labelWidget("label", "Pick teleport destination", 0.2)
-    _status_label.set_location(SbVec3f(-0.1, 0.0, 0.0), SbRotation())
-    root.addChild(_status_label.get_scenegraph())
 
     _read_preferences()
 
@@ -294,7 +256,7 @@ def _hide_menu():
 
 
 def _stop():
-    global _con_menu, _ray, _status_label, _tick_timer, _hide_timer, _started, _gui_root
+    global _con_menu, _edit_menu, _ray, _tick_timer, _hide_timer, _started, _gui_root
     if not _started:
         return
     _started = False
@@ -311,13 +273,13 @@ def _stop():
     if _gui_root is not None:
         if _con_menu is not None:
             _gui_root.removeChild(_con_menu.get_menu_scenegraph())
+        if _edit_menu is not None:
+            _gui_root.removeChild(_edit_menu.get_menu_scenegraph())
         if _ray is not None:
             _gui_root.removeChild(_ray.get_scenegraph())
-        if _status_label is not None:
-            _gui_root.removeChild(_status_label.get_scenegraph())
     _con_menu = None
+    _edit_menu = None
     _ray = None
-    _status_label = None
     _gui_root = None
     locomotion.set_menu_visible(False)
 

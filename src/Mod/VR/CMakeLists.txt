@@ -8,6 +8,9 @@ set(VR_Scripts
     menu.py
     menus.py
     controllers.py
+    interaction.py
+    docinteraction.py
+    preview.py
 )
 
 # controller models (Inventor format), copied to the build tree like CAM's
