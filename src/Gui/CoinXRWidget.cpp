@@ -58,9 +58,6 @@ void for_each_side_index(F&& f)
 
 CoinXRWidget::CoinXRWidget() : QOpenGLWidget()
 {
-     mXRi = new XRInteraction();
-     mXRi->setPriAndSecController(primaryConId, secondaryConId);
-
     uint32_t flatScale = 2;
     QSurfaceFormat format;
     format = this->format();
@@ -176,7 +173,6 @@ CoinXRWidget::~CoinXRWidget()
         instance.destroy();
         instance = nullptr;
     }
-    delete  mXRi;
     delete m_sceneManager;
     doneXrCurrent();
     if (xrContext) {
@@ -1053,7 +1049,6 @@ void CoinXRWidget::prepareScene()
         con0Sep[eyeIndex]->addChild(conTrans[primaryConId]);
         con0Sep[eyeIndex]->addChild(conRotat[primaryConId]);
         con0Sep[eyeIndex]->addChild(conGizmo[primaryConId]);
-        con0Sep[eyeIndex]->addChild(conMenuSep); //menu follows controller placement
         con0Sep[eyeIndex]->addChild(stickRotat[primaryConId]);
         con0Sep[eyeIndex]->addChild(conStick[primaryConId]);
         sGrp[eyeIndex]->addChild(con1Sep[eyeIndex]);
@@ -1063,14 +1058,14 @@ void CoinXRWidget::prepareScene()
         con1Sep[eyeIndex]->addChild(stickRotat[secondaryConId]);
         con1Sep[eyeIndex]->addChild(conStick[secondaryConId]);
 
-        //add ray for picking objects for each eye
-        sGrp[eyeIndex]->addChild(mXRi->getRaySeparator());
+        // GUI root (VR menus, picking ray, labels) filled from Python via
+        // Gui.VR.guiRoot(); independent from the controller gizmos
+        sGrp[eyeIndex]->addChild(conMenuSep);
 
         //add scene
         sGrp[eyeIndex]->addChild(wSep);
 
     });
-    conMenuSep->addChild(mXRi->getMenuSeparator());//Menu container modified in XRInteraction
 }
 
 void CoinXRWidget::pollXrEvents()

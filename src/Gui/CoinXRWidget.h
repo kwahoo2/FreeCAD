@@ -129,9 +129,6 @@
 #include <Inventor/actions/SoRayPickAction.h>
 #include <Inventor/SoPickedPoint.h>
 
-
-#include "XRInteraction.h"
-
 //QOpenGLWidget is a modern replacement for QGLWidget, it performs offscreen rendering
 class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
 {
@@ -162,6 +159,8 @@ class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
     SoRotation *stickRotat[2];
     SoTransform *worldTransform;
     QSurfaceFormat oldFormat;
+    // GUI root (VR menus, picking ray visuals, labels) filled from Python (Mod/VR)
+    // via Gui.VR.guiRoot(); added to both eyes' sGrp
     SoSeparator *conMenuSep;
 
 
@@ -241,9 +240,6 @@ class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
     void vrFillActionMaps(uint32_t i,
                           const std::map<std::string, float>& analog,
                           const std::map<std::string, bool>& digital);
-    //XRInteraction
-    XRInteraction *mXRi;
-
 public:
     explicit CoinXRWidget();
     ~CoinXRWidget();
@@ -289,6 +285,9 @@ public:
     // casts a ray through the world scene (wSep, which includes worldTransform) and
     // returns true with hitPoint set to the closest intersection, in world space.
     bool vrRayPick(const SbVec3f& origin, const SbVec3f& direction, SbVec3f& hitPoint);
+    // GUI root separator (VR menus, ray visuals, labels) to be filled from Python
+    // (Mod/VR) and exposed as Gui.VR.guiRoot(); nullptr when VR is off.
+    SoSeparator* vrGuiRoot() { return xrSessionStarted ? conMenuSep : nullptr; }
 
 protected:
     std::mutex vrMutex;

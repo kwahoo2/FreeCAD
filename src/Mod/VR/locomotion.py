@@ -46,10 +46,32 @@ DEADZONE = 0.05
 # by default and therefore run first and may steal events.
 INTERNAL_PRIORITY = -100
 
+# tunables, also driven from the VR menu (menus.py) and stored in preferences
+scheme = "FREE"            # "FREE" or "ARCH" (movement scheme, menu radio group 1)
+user_mov_speed = 0.5       # linear speed multiplier (menu slider, 0..1)
+user_rot_speed = 0.5       # rotational speed multiplier (menu slider, 0..1)
+lock_to_floor = False      # arch scheme: keep world yaw-only at head height
+
 _timer = None        # fast QTimer driving the stick movement
 _watcher = None      # slow QTimer detecting VR start/stop
 _last_tick = 0.0
 _started = False
+_menu_visible = False  # set by menus.py; movement pauses while the menu is open
+
+
+def set_scheme(s):
+    global scheme
+    scheme = "ARCH" if s == "ARCH" else "FREE"
+
+
+def set_lock_to_floor(enabled):
+    global lock_to_floor
+    lock_to_floor = bool(enabled)
+
+
+def set_menu_visible(visible):
+    global _menu_visible
+    _menu_visible = bool(visible)
 
 
 def _quat_to_rotation(q):
@@ -74,34 +96,19 @@ def _world_placement():
         App.Vector(*wt["translation"]), _quat_to_rotation(wt["orientation"]))
 
 
-def _move_tick():
-    """One movement step, driven by the analog sticks."""
-    global _last_tick
-    if not Gui.VR.isActive():
-        return
-    now = time.monotonic()
-    dt = min(now - _last_tick, 0.1)  # clamp huge gaps (debugger, tab switch)
-    _last_tick = now
-    if dt <= 0.0:
-        return
-
-    world = _world_placement()
+def _move_free(world, dt):
+    """Scheme "free": primary stick translates the world along the controller
+    axis, secondary stick rotates the world around the secondary controller."""
     moved = False
-
-    # primary stick: translate the world along the controller's Z axis.
-    # (worldTransform->combineLeft with identity rotation adds the step
-    # directly to the world translation)
     primary = Gui.VR.controllerState(PRIMARY_HAND)
     if primary and primary["poseActive"]:
         sy = primary["actions"].get("stick_y", 0.0)
         if abs(sy) > DEADZONE:
             r_con = _quat_to_rotation(primary["orientation"])
             con_z = r_con.multVec(App.Vector(0, 0, 1))
-            world.Base = world.Base + con_z * (-sy * MOVE_SPEED * dt)
+            world.Base = world.Base + con_z * (-sy * MOVE_SPEED * dt * user_mov_speed)
             moved = True
 
-    # secondary stick: rotate the world around the secondary controller
-    # position (combineLeft with center = controller position)
     secondary = Gui.VR.controllerState(SECONDARY_HAND)
     if secondary and secondary["poseActive"]:
         actions = secondary["actions"]
@@ -112,14 +119,87 @@ def _move_tick():
             con_x = r_con.multVec(App.Vector(1, 0, 0))
             con_z = r_con.multVec(App.Vector(0, 0, 1))
             center = App.Vector(*secondary["position"])
-            padrot = (App.Rotation(con_x, -sy * ROT_SPEED * dt)
-                      * App.Rotation(con_z, -sx * ROT_SPEED * dt))
+            padrot = (App.Rotation(con_x, -sy * ROT_SPEED * dt * user_rot_speed)
+                      * App.Rotation(con_z, -sx * ROT_SPEED * dt * user_rot_speed))
             # transform p -> center + padrot * (p - center), i.e. combineLeft
             t = App.Placement(center - padrot.multVec(center), padrot)
             world = t.multiply(world)
             moved = True
+    return world, moved
+
+
+def _move_arch(world, dt):
+    """Scheme "arch" (ported from the old C++ controlScheme == 1): primary
+    stick moves up/down and left/right relative to the HMD heading, secondary
+    stick moves forward/backward and rotates the world around its Z axis."""
+    moved = False
+    head = Gui.VR.headPose()
+    r_hmd = _quat_to_rotation(head["orientation"])
+    t_hmd = App.Vector(*head["position"])
+    # controller/head Z axis in world space (heading reference)
+    v = r_hmd.multVec(App.Vector(0, 0, 1))  # (mat02, mat12, mat22)
+    fm = MOVE_SPEED * dt * user_mov_speed
+
+    primary = Gui.VR.controllerState(PRIMARY_HAND)
+    if primary and primary["poseActive"]:
+        a = primary["actions"]
+        sx, sy = a.get("stick_x", 0.0), a.get("stick_y", 0.0)
+        if abs(sx) > DEADZONE or abs(sy) > DEADZONE:
+            step = App.Vector(sx * v.z * fm, sy * fm, -sx * v.x * fm)
+            world.Base = world.Base + step
+            moved = True
+
+    secondary = Gui.VR.controllerState(SECONDARY_HAND)
+    if secondary and secondary["poseActive"]:
+        a = secondary["actions"]
+        sx, sy = a.get("stick_x", 0.0), a.get("stick_y", 0.0)
+        if abs(sx) > DEADZONE or abs(sy) > DEADZONE:
+            step = App.Vector(-sy * v.x * fm, 0.0, -sy * v.z * fm)
+            world.Base = world.Base + step
+            angle = -sx * ROT_SPEED * dt * user_rot_speed
+            rot = App.Rotation(App.Vector(0, 1, 0), angle)
+            t = App.Placement(t_hmd - rot.multVec(t_hmd), rot)
+            world = t.multiply(world)
+            moved = True
+    return world, moved
+
+
+def _apply_floor_lock(world):
+    """Keep the world yaw-only and the head at its stage height."""
+    import math
+    head = Gui.VR.headPose()
+    r_hmd = _quat_to_rotation(head["orientation"])
+    t_hmd = App.Vector(*head["position"])
+    q = world.Rotation.Q  # (x, y, z, w)
+    x, y, z, w = q
+    # yaw (rotation around Y) extracted from the quaternion
+    yaw = math.atan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (y * y + x * x))
+    world.Rotation = App.Rotation(App.Vector(0, 1, 0), yaw)
+    cam_y = (t_hmd + r_hmd.multVec(world.Base)).y
+    world.Base.y += t_hmd.y - cam_y
+    return world
+
+
+def _move_tick():
+    """One movement step, driven by the analog sticks."""
+    global _last_tick
+    if not Gui.VR.isActive():
+        return
+    now = time.monotonic()
+    dt = min(now - _last_tick, 0.1)  # clamp huge gaps (debugger, tab switch)
+    _last_tick = now
+    if dt <= 0.0 or _menu_visible:
+        return
+
+    world = _world_placement()
+    if scheme == "ARCH":
+        world, moved = _move_arch(world, dt)
+    else:
+        world, moved = _move_free(world, dt)
 
     if moved:
+        if lock_to_floor:
+            world = _apply_floor_lock(world)
         _apply_world_transform(world)
 
 

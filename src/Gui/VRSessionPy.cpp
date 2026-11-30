@@ -22,6 +22,7 @@
 #include "View3DInventorXRViewer.h"
 
 #include <Base/Interpreter.h>
+#include <Base/Console.h>
 #include <algorithm>
 
 using namespace Gui;
@@ -134,6 +135,15 @@ void VRSessionPy::init_type()
         "--\n"
         "\n"
         "Unregister a callback previously added with addEventHandler().");
+
+    add_varargs_method(
+        "guiRoot",
+        &VRSessionPy::guiRoot,
+        "guiRoot() -> pivy.coin.SoSeparator or None\\n"
+        "--\\n"
+        "\\n"
+        "Root node of the VR GUI layer (menus, picking ray, labels) in the XR scene.\\n"
+        "Mod/VR attaches its menu scenegraphs here. None when VR is off.");
 
     add_varargs_method(
         "rayPick",
@@ -407,6 +417,22 @@ Py::Object VRSessionPy::worldTransform(const Py::Tuple&)
     dict.setItem("translation", vec3ToTuple(t));
     dict.setItem("orientation", quatToTuple(r));
     return dict;
+}
+
+Py::Object VRSessionPy::guiRoot(const Py::Tuple&)
+{
+    CoinXRWidget* w = activeVrWidget();
+    SoSeparator* root = w ? w->vrGuiRoot() : nullptr;
+    if (!root) {
+        return Py::None();
+    }
+    // wrap the existing Coin node as a pivy object (same pattern as
+    // View3DInventorPy::getSceneGraph)
+    PyObject* proxy = Base::Interpreter()
+                          .createSWIGPointerObj("pivy.coin", "SoSeparator *",
+                                                static_cast<void*>(root), 1);
+    root->ref();
+    return Py::Object(proxy, true);
 }
 
 Py::Object VRSessionPy::rayPick(const Py::Tuple& args)

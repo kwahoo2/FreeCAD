@@ -68,6 +68,7 @@ public:
     Py::Object removeEventHandler(const Py::Tuple&); // removeEventHandler(fn)
     Py::Object simulateEvent(const Py::Tuple&);     // simulateEvent(name, hand) -- testing without hardware
     Py::Object rayPick(const Py::Tuple&);           // rayPick(origin, direction) -> {'point': (x,y,z)} or None
+    Py::Object guiRoot(const Py::Tuple&);           // guiRoot() -> pivy SoSeparator for VR menus/GUI, or None
 
     // Called by CoinXRWidget when input edge events are detected (GIL must be held by caller).
     // Broadcasts (name, hand) to registered handlers in priority order (higher first).

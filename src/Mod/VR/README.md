@@ -11,10 +11,16 @@ are no special cases.
 Built-in behavior (registered with `INTERNAL_PRIORITY = -100`, so user scripts
 with the default priority 0 run first and may steal the events):
 
-- primary stick: translate the world along the controller axis
+- primary stick: translate the world along the controller axis ("Free" scheme)
+  or move relative to the HMD heading ("Arch" scheme)
 - secondary stick: rotate the world around the secondary controller
 - `trigger_released` on the secondary controller: teleport to the point picked
   by `Gui.VR.rayPick()` along the controller's -Z axis
+- primary controller trigger: show/hide the VR menu (`menu.py`, ported from
+  freecad-xr-workbench) and pick its widgets with the controller ray
+
+The menu scenegraph and the picking ray are attached to the GUI root of the XR
+scene, exposed to Python as `Gui.VR.guiRoot()` (a `pivy.coin.SoSeparator`).
 
 ## Reading controller state
 

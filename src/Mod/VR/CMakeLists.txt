@@ -5,6 +5,8 @@ set(VR_Scripts
     Init.py
     README.md
     locomotion.py
+    menu.py
+    menus.py
 )
 
 if(BUILD_GUI)

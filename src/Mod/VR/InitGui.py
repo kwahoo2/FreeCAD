@@ -56,10 +56,15 @@ INTERNAL_PRIORITY = -100  # internal Mod/VR handlers register with this priority
 
 
 def _start_internal_logic():
-    """Start the built-in locomotion/teleport logic (all input goes through
-    the Python event handlers, so user scripts can steal any event)."""
+    """Start the built-in VR logic: locomotion, teleport and the menu system.
+
+    All input goes through the Python event handlers, so user scripts can
+    steal any event by returning True from their handler.
+    """
     import locomotion
+    import menus
     locomotion.start_watcher()
+    menus.start_watcher()
 
 
 _start_internal_logic()
