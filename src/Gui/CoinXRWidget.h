@@ -126,6 +126,8 @@
 #include <Inventor/nodes/SoCube.h>
 #include <Inventor/nodes/SoCylinder.h>
 #include <Inventor/nodes/SoTransform.h>
+#include <Inventor/actions/SoRayPickAction.h>
+#include <Inventor/SoPickedPoint.h>
 
 
 #include "XRInteraction.h"
@@ -159,10 +161,8 @@ class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
     SoCylinder *conStick[2];
     SoRotation *stickRotat[2];
     SoTransform *worldTransform;
-    SoTransform *transfMod;
     QSurfaceFormat oldFormat;
     SoSeparator *conMenuSep;
-    SbVec3f rayAxis;
 
 
     bool quit{ false };
@@ -210,19 +210,10 @@ class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
     xr::CompositionLayerProjection projectionLayer{ {}, {}, 2, projectionLayerViews.data() };
     xr::Space& space{ projectionLayer.space };
 
-    float movSpeed;
     float scaleMod;
-    float userMovSpeed = 1.0f;
-    float userRotSpeed = 1.0f;
-    float currTriggerVal[hands];
-    float oldTriggerVal[hands];
-    bool isNewPickedPoint = false;
-    SbVec3f pickedPCoords = {0.0f, 0.0f, 0.0f};
     QElapsedTimer eTimer; //measure time of frame
     uint32_t primaryConId = 0; //left one one most systemes
     uint32_t secondaryConId = 1;
-    int32_t controlScheme = 0; //0 - "free" movement, world translated (stick forward/backward) along primary controller axis and rotates around secondary controller center,
-    //1 - "arch" movement, primary controller moves up/down, left/right, secondary moves forward/backward and rotates around Z axis.
 
     std::vector<xr::CompositionLayerBaseHeader*> layersPointers;
 
@@ -244,7 +235,6 @@ class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
     void updateXrControls();
     void onSessionStateChanged(const xr::EventDataSessionStateChanged& sessionStateChangedEvent);
 
-    void updateXrGui();
     void vrFillHeadSnapshot();
     void vrFillControllerSnapshot(uint32_t i, const SbVec3f& pos, const SbRotation& rot,
                                   bool poseActive);
@@ -265,6 +255,9 @@ public:
     // Snapshot of the VR input state, refreshed every rendered frame by updateXrViews() /
     // updateXrControls() and readable from Python through the Gui.VR binding (VRSessionPy).
     // Names deliberately avoid "xr" so they do not clash with the pyopenxr module in Python.
+    // Controller position/orientation are in OpenXR stage space (raw pose action values);
+    // vrRayPick() works in scene (document) space, Mod/VR composes the two via the
+    // world transform.
     struct VRControllerSnapshot {
         SbVec3f position;
         SbRotation orientation;
@@ -292,13 +285,10 @@ public:
     void vrQueueEvents(const std::vector<std::pair<std::string, int>>& events); // for Gui.VR.simulateEvent
     void vrSetWorldTransform(const SbVec3f& translation, const SbRotation& rotation);
     void vrGetWorldTransform(SbVec3f& translation, SbRotation& rotation);
-    // set when a Python event handler stole the trigger edge for that hand; the internal
-    // C++ logic checks them (updateXrGui): stolen press suppresses the picking ray,
-    // stolen release suppresses the teleport
-    bool vrTriggerPressStolen[hands] = { false, false };
-    bool vrTriggerReleaseStolen[hands] = { false, false };
-    void vrNoteStolenEdges(const std::vector<std::pair<std::string, int>>& all,
-                           const std::vector<std::pair<std::string, int>>& unconsumed);
+    // Pure query for Python-side interaction logic (teleport picking etc. in Mod/VR):
+    // casts a ray through the world scene (wSep, which includes worldTransform) and
+    // returns true with hitPoint set to the closest intersection, in world space.
+    bool vrRayPick(const SbVec3f& origin, const SbVec3f& direction, SbVec3f& hitPoint);
 
 protected:
     std::mutex vrMutex;

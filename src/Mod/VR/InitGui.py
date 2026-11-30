@@ -53,3 +53,13 @@ def add_event_handler(fn, event=None, priority=0):
 
 
 INTERNAL_PRIORITY = -100  # internal Mod/VR handlers register with this priority
+
+
+def _start_internal_logic():
+    """Start the built-in locomotion/teleport logic (all input goes through
+    the Python event handlers, so user scripts can steal any event)."""
+    import locomotion
+    locomotion.start_watcher()
+
+
+_start_internal_logic()

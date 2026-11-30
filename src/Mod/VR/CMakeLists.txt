@@ -4,11 +4,21 @@
 set(VR_Scripts
     Init.py
     README.md
+    locomotion.py
 )
 
 if(BUILD_GUI)
     list(APPEND VR_Scripts InitGui.py)
 endif(BUILD_GUI)
+
+add_custom_target(VRScripts ALL
+        SOURCES ${VR_Scripts}
+        )
+
+fc_target_copy_resource(VRScripts
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_BINARY_DIR}/Mod/VR
+        ${VR_Scripts})
 
 INSTALL(
     FILES

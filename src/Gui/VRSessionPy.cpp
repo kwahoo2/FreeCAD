@@ -136,6 +136,18 @@ void VRSessionPy::init_type()
         "Unregister a callback previously added with addEventHandler().");
 
     add_varargs_method(
+        "rayPick",
+        &VRSessionPy::rayPick,
+        "rayPick(origin, direction) -> dict or None\\n"
+        "--\\n"
+        "\\n"
+        "Cast a ray through the 3D scene and return the closest hit as\\n"
+        "{'point': (x, y, z)}, or None if the ray hits nothing. origin and direction\\n"
+        "are (x, y, z) sequences in scene (document) space -- the same space as the\\n"
+        "controller gizmo poses. Used by the Mod/VR teleport logic; user scripts may\\n"
+        "use it for their own picking.");
+
+    add_varargs_method(
         "simulateEvent",
         &VRSessionPy::simulateEvent,
         "simulateEvent(name, hand)\n"
@@ -377,9 +389,6 @@ Py::Object VRSessionPy::simulateEvent(const Py::Tuple& args)
     std::vector<std::pair<std::string, int>> unconsumed = dispatchEvents(events);
     CoinXRWidget* w = activeVrWidget();
     if (w) {
-        // same stolen-edge bookkeeping as for real hardware events, so simulateEvent
-        // exercises the C++ gates (picking ray / teleport) exactly like a real press
-        w->vrNoteStolenEdges(events, unconsumed);
         w->vrQueueEvents(unconsumed);
     }
     return Py::None();
@@ -397,6 +406,47 @@ Py::Object VRSessionPy::worldTransform(const Py::Tuple&)
     Py::Dict dict;
     dict.setItem("translation", vec3ToTuple(t));
     dict.setItem("orientation", quatToTuple(r));
+    return dict;
+}
+
+Py::Object VRSessionPy::rayPick(const Py::Tuple& args)
+{
+    CoinXRWidget* w = activeVrWidget();
+    if (!w) {
+        return Py::None();
+    }
+    if (args.size() != 2) {
+        throw Py::ValueError("rayPick(origin, direction) expected");
+    }
+    auto asVec3 = [](const Py::Object& o, const char* what) {
+        Py::Sequence s(o);
+        if (s.size() != 3) {
+            throw Py::ValueError(std::string(what) + " must be an (x, y, z) sequence");
+        }
+        auto asFloat = [](const Py::Object& v) {
+            PyObject* p = v.ptr();
+            if (PyFloat_Check(p)) {
+                return static_cast<float>(PyFloat_AsDouble(p));
+            }
+            if (PyLong_Check(p)) {
+                return static_cast<float>(PyLong_AsLong(p));
+            }
+            throw Py::TypeError("expected numbers");
+        };
+        return SbVec3f(asFloat(s[0]), asFloat(s[1]), asFloat(s[2]));
+    };
+    SbVec3f origin = asVec3(args[0], "origin");
+    SbVec3f direction = asVec3(args[1], "direction");
+    if (direction.length() < 1e-12f) {
+        throw Py::ValueError("direction must be a non-zero vector");
+    }
+    direction.normalize();
+    SbVec3f hit;
+    if (!w->vrRayPick(origin, direction, hit)) {
+        return Py::None();
+    }
+    Py::Dict dict;
+    dict.setItem("point", vec3ToTuple(hit));
     return dict;
 }
 

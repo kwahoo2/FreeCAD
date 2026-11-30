@@ -371,7 +371,6 @@ void CoinXRWidget::renderXrFrame()
         qint64 et = eTimer.nsecsElapsed();
         eTimer.restart();
 
-        movSpeed = static_cast<float>(et) * 0.000000005f;
         if (et > 0)
         {
             qint64 frt = 1000000000 / et;
@@ -379,7 +378,6 @@ void CoinXRWidget::renderXrFrame()
         }
         endXrFrame();
         update(); //schedule preview repaint (paintGL draws mirrorTexture)
-        updateXrGui();
     }
     doneXrCurrent();
 }
@@ -676,12 +674,6 @@ void CoinXRWidget::prepareXrCompositionLayers()
 
 void CoinXRWidget::prepareControls()
 {
-
-    for (uint32_t i = 0; i < hands; i++)
-    {
-        currTriggerVal[i] = 0.0f;
-        oldTriggerVal[i] = 0.0f;
-    }
 
     xr::ActionSetCreateInfo actionSetInfo{ };
     actionSetInfo.priority = 0;
@@ -1030,8 +1022,6 @@ void CoinXRWidget::prepareScene()
 
     wSep = new SoSeparator;
     worldTransform = new SoTransform(); //use for navigation in the world
-    transfMod = new SoTransform(); //modifier of transformation
-
     //wSep->addChild(worldTransform);
     wSep->addChild(scene);
 
@@ -1243,41 +1233,9 @@ void CoinXRWidget::vrFillActionMaps(uint32_t i,
         Base::PyGILStateLocker gil;
         queued = Gui::VRSessionPy::dispatchEvents(newEvents);
     }
-    vrNoteStolenEdges(newEvents, queued);
     if (!queued.empty()) {
         std::lock_guard<std::mutex> lock(vrMutex);
         vrEvents.insert(vrEvents.end(), queued.begin(), queued.end());
-    }
-}
-
-void CoinXRWidget::vrNoteStolenEdges(const std::vector<std::pair<std::string, int>>& all,
-                                     const std::vector<std::pair<std::string, int>>& unconsumed)
-{
-    // Called for every batch of input edge events (real hardware via vrFillActionMaps and
-    // synthetic via Gui.VR.simulateEvent). If a Python handler stole a trigger edge, the
-    // internal C++ trigger logic must not react to it (checked in updateXrGui).
-    auto occurred = [&](const char* name, uint32_t h) {
-        for (const auto& e : all) {
-            if (e.first == name && e.second == static_cast<int>(h)) return true;
-        }
-        return false;
-    };
-    auto survived = [&](const char* name, uint32_t h) {
-        for (const auto& e : unconsumed) {
-            if (e.first == name && e.second == static_cast<int>(h)) return true;
-        }
-        return false;
-    };
-    for (uint32_t h = 0; h < hands; ++h) {
-        if (occurred("trigger_pressed", h) && !survived("trigger_pressed", h)) {
-            vrTriggerPressStolen[h] = true;
-        }
-        if (occurred("trigger_released", h)) {
-            vrTriggerPressStolen[h] = false; // hold over; picking may resume on next press
-            if (!survived("trigger_released", h)) {
-                vrTriggerReleaseStolen[h] = true;
-            }
-        }
     }
 }
 
@@ -1327,10 +1285,6 @@ void CoinXRWidget::updateXrViews()
 
 void CoinXRWidget::updateXrControls()
 {
-    userMovSpeed = mXRi->getMovementSpeed();
-    userRotSpeed = mXRi->getRotationSpeed();
-    controlScheme = mXRi->getControlScheme();
-
     const xr::ActiveActionSet activeActionSet(actionSet, xr::Path());
 
     xr::ActionsSyncInfo syncInfo {};
@@ -1343,7 +1297,6 @@ void CoinXRWidget::updateXrControls()
     xr::SpaceLocation spaceLocation[hands]; //xrSpaceLocation contains "pose" field with position and orientation
     xr::ActionStateFloat xLeverValue[hands]; //analog stick
     xr::ActionStateFloat yLeverValue[hands];
-    xr::ActionStateFloat grabValue[hands];
 
     SbRotation conrot[2];
     SbVec3f conpos[2];
@@ -1403,10 +1356,6 @@ void CoinXRWidget::updateXrControls()
         /*Base::Console().warning("Stick %d: Xval %f Yval %f \n", i,
                                 xLeverValue[i].currentState, yLeverValue[i].currentState);*/
 
-        //triggers
-        getInfo.action = grabAction;
-        session.getActionStateFloat(getInfo, grabValue[i]);
-
         // refresh the Python-readable input snapshot (Gui.VR)
         vrFillControllerSnapshot(i, conpos[i], conrot[i], poseState.isActive != 0);
 
@@ -1434,13 +1383,9 @@ void CoinXRWidget::updateXrControls()
             vrFillActionMaps(i, analog, digital);
         }
 
-        /*Base::Console().warning("Trigger %d: %f \n", i,
-                                grabValue[i].currentState);*/
-
-        //scene transformations
+        //stick gizmo orientation follows the analog stick
         float xaxis = xLeverValue[i].currentState;
         float yaxis = yLeverValue[i].currentState;
-        currTriggerVal[i] = grabValue[i].currentState;
 
         SoRotationXYZ *xrot = new SoRotationXYZ;
         xrot->axis.setValue(SoRotationXYZ::Z); //X of a controller rotates around worls's Z
@@ -1451,154 +1396,25 @@ void CoinXRWidget::updateXrControls()
         xrot->getRotation();
         stickRotat[i]->rotation.setValue(xrot->getRotation() * yrot->getRotation());
 
-        float finalMovSpeed = movSpeed * userMovSpeed;
-
-        if (controlScheme == 0)
-        {
-            float qx = localConTransf->rotation.getValue()[0];
-            float qy = localConTransf->rotation.getValue()[1];
-            float qz = localConTransf->rotation.getValue()[2];
-            float qw = localConTransf->rotation.getValue()[3];
-
-            //https://www.euclideanspace.com/maths/geometry/rotations/conversions/quaternionToMatrix/index.htm
-            float mat00 = 1-2*qy*qy-2*qz*qz;
-            //float mat01 = 2*qx*qy-2*qz*qw;
-            float mat02 = 2*qx*qz+2*qy*qw;
-            float mat10 = 2*qx*qy+2*qz*qw;
-            //float mat11 = 1-2*qx*qx-2*qz*qz;
-            float mat12 = 2*qy*qz-2*qx*qw;
-            float mat20 = 2*qx*qz-2*qy*qw;
-            //float mat21 = 2*qy*qz+2*qx*qw;
-            float mat22 = 1-2*qx*qx-2*qy*qy;
-
-            if (i == primaryConId){
-                SbVec3f step = SbVec3f(0.0f, 0.0f, 0.0f);
-                float z0 = mat02;
-                float z1 = mat12;
-                float z2 = mat22;
-                step = SbVec3f(-yaxis * z0 * finalMovSpeed, -yaxis * z1 * finalMovSpeed, -yaxis * z2 * finalMovSpeed);
-                transfMod->translation.setValue(step);
-
-                if (!mXRi->isMenuMode()) //do not allow user movement if menumode is active
-                {
-                    worldTransform->combineLeft(transfMod);
-                }
-
-            }
-            if (i == secondaryConId){
-                SbVec3f conXaxis = SbVec3f(mat00, mat10, mat20);
-                SbVec3f conZaxis = SbVec3f(mat02, mat12, mat22);
-                SbRotation conXrot = SbRotation(conXaxis, -yaxis); //stick moves world around one of controller axes
-                SbRotation conZrot = SbRotation(conZaxis, -xaxis);
-                SbRotation padrot = SbRotation();
-                padrot = conXrot * conZrot;
-                padrot.scaleAngle(0.5f * movSpeed * userRotSpeed);
-                transfMod->center.setValue(conpos[i]);
-                transfMod->rotation.setValue(padrot);
-                if (!mXRi->isMenuMode())
-                {
-                    worldTransform->combineLeft(transfMod);
-                }
-            }
-        }
-        if (controlScheme == 1)
-        {
-            float qx = hmdrot[0];
-            float qy = hmdrot[1];
-            float qz = hmdrot[2];
-            float qw = hmdrot[3];
-
-            float mat02 = 2*qx*qz+2*qy*qw;
-            float mat22 = 1-2*qx*qx-2*qy*qy;
-
-            if (i == primaryConId){
-                SbVec3f step = SbVec3f(0.0f, 0.0f, 0.0f);
-                step = SbVec3f(0.0f, yaxis * finalMovSpeed, 0.0f);
-                float z0 = mat02;
-                float z2 = mat22;
-                step = step + SbVec3f(xaxis * z2 * finalMovSpeed, 0.0f, -xaxis * z0 * finalMovSpeed);
-                transfMod->center.setValue(hmdpos);
-                transfMod->translation.setValue(step);
-                if (!mXRi->isMenuMode()) //do not allow user movement if menumode is active
-                {
-                    worldTransform->combineLeft(transfMod);
-                }
-
-
-            }
-            if (i == secondaryConId){
-                SbVec3f step = SbVec3f(0.0f, 0.0f, 0.0f);
-                float z0 = mat02;
-                float z2 = mat22;
-                step = step + SbVec3f(-yaxis * z0 * finalMovSpeed, 0.0f, -yaxis * z2 * finalMovSpeed);
-                transfMod->center.setValue(hmdpos);
-                transfMod->translation.setValue(step);
-                SbRotation worldZrot = SbRotation(SbVec3f(0.0f, 1.0f,  0.0f), -xaxis);
-                worldZrot.scaleAngle(0.5f * movSpeed * userRotSpeed);
-                transfMod->rotation.setValue(worldZrot);
-                if (!mXRi->isMenuMode())
-                {
-                    worldTransform->combineLeft(transfMod);
-                }
-
-            }
-
-        }
-        float gqx = conRotat[secondaryConId]->rotation.getValue()[0];
-        float gqy = conRotat[secondaryConId]->rotation.getValue()[1];
-        float gqz = conRotat[secondaryConId]->rotation.getValue()[2];
-        float gqw = conRotat[secondaryConId]->rotation.getValue()[3];
-
-        float gmat02 = 2*gqx*gqz+2*gqy*gqw;
-        float gmat12 = 2*gqy*gqz-2*gqx*gqw;
-        float gmat22 = 1-2*gqx*gqx-2*gqy*gqy;
-
-        rayAxis = SbVec3f(gmat02, gmat12, gmat22);
-
-        //XRInteraction
-        mXRi->setControllerState(i, conTrans[i], conRotat[i], currTriggerVal[i], xaxis, yaxis);
-    }
-
-    for (uint32_t i = 0; i < hands; i++)
-    {
-        oldTriggerVal[i] = currTriggerVal[i];
     }
 }
 
-void CoinXRWidget::updateXrGui()
+bool CoinXRWidget::vrRayPick(const SbVec3f& origin, const SbVec3f& direction, SbVec3f& hitPoint)
 {
-    //picking ray
-    SbVec3f startVec = conTrans[secondaryConId]->translation.getValue();
-    SbVec3f endVec = conTrans[secondaryConId]->translation.getValue() - rayAxis;
-
-
-    // do traversal only if trigger pressed (and the press was not stolen by a Python
-    // handler, Gui.VR.addEventHandler returning True), because it is expensive
-    if (currTriggerVal[secondaryConId] >= 0.5f && !vrTriggerPressStolen[secondaryConId])
-    {
-
-        mXRi->findPickedObject(wSep, vpReg,
-                                    startVec, endVec, rayAxis,
-                                    nearPlane, farPlane,
-                                    isNewPickedPoint, pickedPCoords);
-
+    // Pure scene query used by the Python-side interaction logic (Mod/VR), e.g. teleport
+    // picking. The ray is given in scene (document) space -- the same space in which the
+    // controller gizmos (conTrans/conRotat) are placed -- and the returned hit point is
+    // in that space too.
+    std::lock_guard<std::mutex> lock(vrMutex);
+    SoRayPickAction pickAction(vpReg);
+    pickAction.setRay(origin, direction, nearPlane, farPlane);
+    pickAction.apply(wSep);
+    const SoPickedPoint* pickedPoint = pickAction.getPickedPoint();
+    if (!pickedPoint) {
+        return false;
     }
-    // teleport when trigger is released, unless a Python event handler stole the
-    // "trigger_released" event (Gui.VR.addEventHandler returning True)
-    const bool triggerReleaseStolen = vrTriggerReleaseStolen[secondaryConId];
-    vrTriggerReleaseStolen[secondaryConId] = false;
-    if (currTriggerVal[secondaryConId] < 0.5f && isNewPickedPoint == true && !triggerReleaseStolen)
-    {
-        isNewPickedPoint = false;
-        SoTransform *teleportTransf = new SoTransform;
-        teleportTransf->translation.setValue(pickedPCoords - camera[0]->position.getValue() + SbVec3f(0.0f, hmdpos[1], 0.0f));
-        worldTransform->combineRight(teleportTransf);
-    }
-
-    //prepare and execute commands
-    mXRi->applyInput(primaryConId);
-
-
+    hitPoint = pickedPoint->getPoint();
+    return true;
 }
 
 void CoinXRWidget::endXrFrame()

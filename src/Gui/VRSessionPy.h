@@ -67,6 +67,7 @@ public:
     Py::Object addEventHandler(const Py::Tuple& args, const Py::Dict& kwargs); // addEventHandler(fn, event=None, priority=0)
     Py::Object removeEventHandler(const Py::Tuple&); // removeEventHandler(fn)
     Py::Object simulateEvent(const Py::Tuple&);     // simulateEvent(name, hand) -- testing without hardware
+    Py::Object rayPick(const Py::Tuple&);           // rayPick(origin, direction) -> {'point': (x,y,z)} or None
 
     // Called by CoinXRWidget when input edge events are detected (GIL must be held by caller).
     // Broadcasts (name, hand) to registered handlers in priority order (higher first).
