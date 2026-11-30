@@ -96,6 +96,34 @@ def _world_placement():
         App.Vector(*wt["translation"]), _quat_to_rotation(wt["orientation"]))
 
 
+def head_scene_pose():
+    """Head pose in scene space: M_cam = H * W (same as the C++ camera)."""
+    head = Gui.VR.headPose()
+    if head is None:
+        return None
+    h = App.Placement(App.Vector(*head["position"]),
+                      _quat_to_rotation(head["orientation"]))
+    m = h.multiply(_world_placement())
+    return m.Base, m.Rotation
+
+
+def controller_scene_pose(hand):
+    """Controller pose in scene space, same math as the C++ gizmo:
+    M_gizmo = M_cam * H^-1 * M_local with M_cam = H * W (H = head pose,
+    W = world transform). This keeps the controller fixed relative to the
+    head when the world transform changes (teleport / stick locomotion)."""
+    state = Gui.VR.controllerState(hand)
+    head = Gui.VR.headPose()
+    if state is None or head is None:
+        return None
+    h = App.Placement(App.Vector(*head["position"]),
+                      _quat_to_rotation(head["orientation"]))
+    c = App.Placement(App.Vector(*state["position"]),
+                      _quat_to_rotation(state["orientation"]))
+    m = h.multiply(_world_placement()).multiply(h.inverse()).multiply(c)
+    return m.Base, m.Rotation
+
+
 def _move_free(world, dt):
     """Scheme "free": primary stick translates the world along the controller
     axis, secondary stick rotates the world around the secondary controller."""
@@ -104,8 +132,8 @@ def _move_free(world, dt):
     if primary and primary["poseActive"]:
         sy = primary["actions"].get("stick_y", 0.0)
         if abs(sy) > DEADZONE:
-            r_con = _quat_to_rotation(primary["orientation"])
-            con_z = r_con.multVec(App.Vector(0, 0, 1))
+            pose = controller_scene_pose(PRIMARY_HAND)
+            con_z = pose[1].multVec(App.Vector(0, 0, 1))
             world.Base = world.Base + con_z * (-sy * MOVE_SPEED * dt * user_mov_speed)
             moved = True
 
@@ -115,10 +143,10 @@ def _move_free(world, dt):
         sx = actions.get("stick_x", 0.0)
         sy = actions.get("stick_y", 0.0)
         if abs(sx) > DEADZONE or abs(sy) > DEADZONE:
-            r_con = _quat_to_rotation(secondary["orientation"])
-            con_x = r_con.multVec(App.Vector(1, 0, 0))
-            con_z = r_con.multVec(App.Vector(0, 0, 1))
-            center = App.Vector(*secondary["position"])
+            pose = controller_scene_pose(SECONDARY_HAND)
+            con_x = pose[1].multVec(App.Vector(1, 0, 0))
+            con_z = pose[1].multVec(App.Vector(0, 0, 1))
+            center = pose[0]
             padrot = (App.Rotation(con_x, -sy * ROT_SPEED * dt * user_rot_speed)
                       * App.Rotation(con_z, -sx * ROT_SPEED * dt * user_rot_speed))
             # transform p -> center + padrot * (p - center), i.e. combineLeft

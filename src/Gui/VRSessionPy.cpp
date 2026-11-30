@@ -137,6 +137,15 @@ void VRSessionPy::init_type()
         "Unregister a callback previously added with addEventHandler().");
 
     add_varargs_method(
+        "setControllerGizmosVisible",
+        &VRSessionPy::setControllerGizmosVisible,
+        "setControllerGizmosVisible(visible)\\n"
+        "--\\n"
+        "\\n"
+        "Show/hide the fallback cube controller gizmos. Mod/VR hides them when it\\n"
+        "draws real controller models (loaded from Resources/controllers/*.iv) instead.");
+
+    add_varargs_method(
         "guiRoot",
         &VRSessionPy::guiRoot,
         "guiRoot() -> pivy.coin.SoSeparator or None\\n"
@@ -417,6 +426,19 @@ Py::Object VRSessionPy::worldTransform(const Py::Tuple&)
     dict.setItem("translation", vec3ToTuple(t));
     dict.setItem("orientation", quatToTuple(r));
     return dict;
+}
+
+Py::Object VRSessionPy::setControllerGizmosVisible(const Py::Tuple& args)
+{
+    if (args.size() != 1) {
+        throw Py::ValueError("setControllerGizmosVisible(visible) expected");
+    }
+    CoinXRWidget* w = activeVrWidget();
+    if (!w) {
+        return Py::None();
+    }
+    w->vrSetGizmoVisible(args[0].isTrue());
+    return Py::None();
 }
 
 Py::Object VRSessionPy::guiRoot(const Py::Tuple&)

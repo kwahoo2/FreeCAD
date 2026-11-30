@@ -119,12 +119,11 @@
 #include <Inventor/nodes/SoSeparator.h>
 #include <Inventor/nodes/SoFrustumCamera.h>
 #include <Inventor/nodes/SoDirectionalLight.h>
-#include <Inventor/nodes/SoRotationXYZ.h>
 #include <Inventor/nodes/SoRotation.h>
 #include <Inventor/nodes/SoTranslation.h>
 #include <Inventor/nodes/SoScale.h>
 #include <Inventor/nodes/SoCube.h>
-#include <Inventor/nodes/SoCylinder.h>
+#include <Inventor/nodes/SoSwitch.h>
 #include <Inventor/nodes/SoTransform.h>
 #include <Inventor/actions/SoRayPickAction.h>
 #include <Inventor/SoPickedPoint.h>
@@ -151,12 +150,12 @@ class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
     SoSeparator *con0Sep[2];
     SoSeparator *con1Sep[2];
     SoCube *conGizmo[2];
+    SoSwitch *gizmoSwitch[2]; // wraps the fallback cube gizmo; hidden when a real
+                              // controller model is shown (Python, Mod/VR/controllers.py)
     SoTranslation *conTrans[2];
     SoRotation *conRotat[2];
     SbRotation hmdrot;
     SbVec3f hmdpos;
-    SoCylinder *conStick[2];
-    SoRotation *stickRotat[2];
     SoTransform *worldTransform;
     QSurfaceFormat oldFormat;
     // GUI root (VR menus, picking ray visuals, labels) filled from Python (Mod/VR)
@@ -209,7 +208,6 @@ class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
     xr::CompositionLayerProjection projectionLayer{ {}, {}, 2, projectionLayerViews.data() };
     xr::Space& space{ projectionLayer.space };
 
-    float scaleMod;
     QElapsedTimer eTimer; //measure time of frame
     uint32_t primaryConId = 0; //left one one most systemes
     uint32_t secondaryConId = 1;
@@ -288,6 +286,9 @@ public:
     // GUI root separator (VR menus, ray visuals, labels) to be filled from Python
     // (Mod/VR) and exposed as Gui.VR.guiRoot(); nullptr when VR is off.
     SoSeparator* vrGuiRoot() { return xrSessionStarted ? conMenuSep : nullptr; }
+    // show/hide the fallback cube controller gizmos (hidden when real controller
+    // models are drawn from Python)
+    void vrSetGizmoVisible(bool visible);
 
 protected:
     std::mutex vrMutex;

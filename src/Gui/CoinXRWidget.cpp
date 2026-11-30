@@ -1007,11 +1007,9 @@ void CoinXRWidget::prepareScene()
         conGizmo[id]->width.setValue(0.1f);
         conGizmo[id]->height.setValue(0.05f);
         conGizmo[id]->depth.setValue(0.3f);
-        conStick[id] = new SoCylinder();
-        stickRotat[id] = new SoRotation();
-        stickRotat[id]->rotation.setValue(0, 0, 0, 0);
-        conStick[id]->radius.setValue(0.03f);
-        conStick[id]->height.setValue(0.1f);
+        gizmoSwitch[id] = new SoSwitch();
+        gizmoSwitch[id]->whichChild = SO_SWITCH_ALL;
+        gizmoSwitch[id]->addChild(conGizmo[id]);
     }
 
     scene = new SoSeparator(0); // Placeholder.
@@ -1048,15 +1046,11 @@ void CoinXRWidget::prepareScene()
         sGrp[eyeIndex]->addChild(con0Sep[eyeIndex]);
         con0Sep[eyeIndex]->addChild(conTrans[primaryConId]);
         con0Sep[eyeIndex]->addChild(conRotat[primaryConId]);
-        con0Sep[eyeIndex]->addChild(conGizmo[primaryConId]);
-        con0Sep[eyeIndex]->addChild(stickRotat[primaryConId]);
-        con0Sep[eyeIndex]->addChild(conStick[primaryConId]);
+        con0Sep[eyeIndex]->addChild(gizmoSwitch[primaryConId]);
         sGrp[eyeIndex]->addChild(con1Sep[eyeIndex]);
         con1Sep[eyeIndex]->addChild(conTrans[secondaryConId]);
         con1Sep[eyeIndex]->addChild(conRotat[secondaryConId]);
-        con1Sep[eyeIndex]->addChild(conGizmo[secondaryConId]);
-        con1Sep[eyeIndex]->addChild(stickRotat[secondaryConId]);
-        con1Sep[eyeIndex]->addChild(conStick[secondaryConId]);
+        con1Sep[eyeIndex]->addChild(gizmoSwitch[secondaryConId]);
 
         // GUI root (VR menus, picking ray, labels) filled from Python via
         // Gui.VR.guiRoot(); independent from the controller gizmos
@@ -1234,6 +1228,13 @@ void CoinXRWidget::vrFillActionMaps(uint32_t i,
     }
 }
 
+static SbVec3f rotVec(const SbRotation& r, const SbVec3f& v)
+{
+    SbVec3f out;
+    r.multVec(v, out);
+    return out;
+}
+
 void CoinXRWidget::updateXrViews()
 {
     xr::ViewState vs;
@@ -1248,19 +1249,17 @@ void CoinXRWidget::updateXrViews()
         //Base::Console().warning("Hmd location: %f %f %f\n",
          //                       hmdpos[0], hmdpos[1], hmdpos[2]);
 
-        SoTransform *camTransform = new SoTransform();
-        camTransform->translation.setValue(worldTransform->translation.getValue()); //transfer values only
-        camTransform->rotation.setValue(worldTransform->rotation.getValue());
-        camTransform->center.setValue(worldTransform->center.getValue());
+        // Camera pose = H * W (head pose composed with the world transform).
+        // Computed with plain SbRotation/SbVec3f math (T(t)R(r) convention) to avoid
+        // SbMatrix/SoTransform field-convention pitfalls: the matrix translation is
+        // t_h + R_h * t_w, the rotation is R_h * R_w.
+        SbRotation wRot = worldTransform->rotation.getValue();
+        SbVec3f wPos = worldTransform->translation.getValue();
+        SbRotation cRot = hmdrot * wRot;
+        SbVec3f cPos = hmdpos + rotVec(hmdrot, wPos);
 
-        SoTransform *hmdTransf = new SoTransform();
-        hmdTransf->translation.setValue(hmdpos);
-        hmdTransf->rotation.setValue(hmdrot);
-
-        camTransform->combineLeft(hmdTransf); //combine real hmd and arificial (stick-driven) camera movement
-
-        camera[eyeIndex]->orientation.setValue(camTransform->rotation.getValue());
-        camera[eyeIndex]->position.setValue(camTransform->translation.getValue());
+        camera[eyeIndex]->orientation.setValue(cRot);
+        camera[eyeIndex]->position.setValue(cPos);
 
         float pfLeft = tan(viewState.fov.angleLeft);
         float pfRight = tan(viewState.fov.angleRight);
@@ -1290,8 +1289,6 @@ void CoinXRWidget::updateXrControls()
     session.syncActions(syncInfo);
 
     xr::SpaceLocation spaceLocation[hands]; //xrSpaceLocation contains "pose" field with position and orientation
-    xr::ActionStateFloat xLeverValue[hands]; //analog stick
-    xr::ActionStateFloat yLeverValue[hands];
 
     SbRotation conrot[2];
     SbVec3f conpos[2];
@@ -1326,32 +1323,28 @@ void CoinXRWidget::updateXrControls()
 
 
 
-        SoTransform *conTransform = new SoTransform();
-        conTransform->translation.setValue(worldTransform->translation.getValue());
-        conTransform->rotation.setValue(worldTransform->rotation.getValue());
-        conTransform->center.setValue(worldTransform->center.getValue());
+        // Gizmo pose in scene space: M_gizmo = M_cam * H^-1 * M_local, with M_cam = H * W
+        // the camera pose (H = head pose, W = world transform). This keeps the gizmo fixed
+        // relative to the head when W changes (teleport / stick locomotion); combining the
+        // local pose directly with W (M_local * W) would make the controllers drift with the
+        // world instead of staying at the physical hand position.
+        // Plain SbRotation/SbVec3f math, T(t)R(r) convention:
+        SbRotation wRot = worldTransform->rotation.getValue();
+        SbVec3f wPos = worldTransform->translation.getValue();
+        SbRotation hInv = hmdrot.inverse();
+        // X = H^-1 * C_local
+        SbVec3f xPos = rotVec(hInv, conpos[i] - hmdpos);
+        SbRotation xRot = hInv * conrot[i];
+        // A = H * W  (camera pose)
+        SbVec3f aPos = hmdpos + rotVec(hmdrot, wPos);
+        SbRotation aRot = hmdrot * wRot;
+        // M_gizmo = A * X
+        SbVec3f gPos = aPos + rotVec(aRot, xPos);
+        SbRotation gRot = aRot * xRot;
+        conTrans[i]->translation.setValue(gPos);
+        conRotat[i]->rotation.setValue(gRot);
 
-        SoTransform *localConTransf = new SoTransform();
-        localConTransf->translation.setValue(conpos[i]);
-        localConTransf->rotation.setValue(conrot[i]);
-        conTransform->combineLeft(localConTransf); //combine real hmd and arificial (stick-driven) movement
 
-        conTrans[i]->translation.setValue(conTransform->translation.getValue());
-        conRotat[i]->rotation.setValue(conTransform->rotation.getValue());
-
-
-        //analog sticks
-        getInfo.action = xLeverAction;
-        session.getActionStateFloat(getInfo, xLeverValue[i]);
-
-        getInfo.action = yLeverAction;
-        session.getActionStateFloat(getInfo, yLeverValue[i]);
-
-
-        /*Base::Console().warning("Stick %d: Xval %f Yval %f \n", i,
-                                xLeverValue[i].currentState, yLeverValue[i].currentState);*/
-
-        // refresh the Python-readable input snapshot (Gui.VR)
         vrFillControllerSnapshot(i, conpos[i], conrot[i], poseState.isActive != 0);
 
         // generic name-keyed action map for the Python API (Gui.VR.controllerState()["actions"])
@@ -1377,20 +1370,13 @@ void CoinXRWidget::updateXrControls()
             }
             vrFillActionMaps(i, analog, digital);
         }
+    }
+}
 
-        //stick gizmo orientation follows the analog stick
-        float xaxis = xLeverValue[i].currentState;
-        float yaxis = yLeverValue[i].currentState;
-
-        SoRotationXYZ *xrot = new SoRotationXYZ;
-        xrot->axis.setValue(SoRotationXYZ::Z); //X of a controller rotates around worls's Z
-        xrot->angle.setValue(-xaxis);
-        SoRotationXYZ *yrot = new SoRotationXYZ;
-        yrot->axis.setValue(SoRotationXYZ::X); //Y of a controller rotates around worls's X
-        yrot->angle.setValue(-yaxis);
-        xrot->getRotation();
-        stickRotat[i]->rotation.setValue(xrot->getRotation() * yrot->getRotation());
-
+void CoinXRWidget::vrSetGizmoVisible(bool visible)
+{
+    for (uint32_t i = 0; i < hands; i++) {
+        gizmoSwitch[i]->whichChild = visible ? SO_SWITCH_ALL : SO_SWITCH_NONE;
     }
 }
 

@@ -22,6 +22,18 @@ with the default priority 0 run first and may steal the events):
 The menu scenegraph and the picking ray are attached to the GUI root of the XR
 scene, exposed to Python as `Gui.VR.guiRoot()` (a `pivy.coin.SoSeparator`).
 
+## Controller models
+
+`controllers.py` loads the Inventor models `Resources/controllers/left_con.iv`
+/ `right_con.iv` (ported from freecad-xr-workbench) onto the GUI root and
+updates their poses from `Gui.VR.controllerState()`; the fallback cube gizmos
+are hidden via `Gui.VR.setControllerGizmosVisible(False)`.
+
+OpenXR render-model extensions (`XR_EXT_interaction_render_model`,
+`XR_EXT_render_model`, `XR_FB_render_model`) would provide runtime glTF
+controller models, but Monado does not implement them and Coin cannot parse
+glTF directly, so the bundled `.iv` models are used.
+
 ## Reading controller state
 
 ```python

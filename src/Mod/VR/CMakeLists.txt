@@ -7,7 +7,14 @@ set(VR_Scripts
     locomotion.py
     menu.py
     menus.py
+    controllers.py
 )
+
+# controller models (Inventor format), copied to the build tree like CAM's
+# machine templates
+file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/Resources/controllers/
+     DESTINATION ${CMAKE_BINARY_DIR}/Mod/VR/Resources/controllers
+     FILES_MATCHING PATTERN "*.iv")
 
 if(BUILD_GUI)
     list(APPEND VR_Scripts InitGui.py)
@@ -27,4 +34,13 @@ INSTALL(
         ${VR_Scripts}
     DESTINATION
         Mod/VR
+)
+
+INSTALL(
+    DIRECTORY
+        Resources/
+    DESTINATION
+        Mod/VR/Resources
+    FILES_MATCHING
+        PATTERN "*.iv"
 )
