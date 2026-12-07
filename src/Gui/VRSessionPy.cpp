@@ -156,6 +156,15 @@ void VRSessionPy::init_type()
         "Mod/VR attaches its menu scenegraphs here. None when VR is off.");
 
     add_varargs_method(
+        "pickRoot",
+        &VRSessionPy::pickRoot,
+        "pickRoot() -> pivy.coin.SoSeparator or None\\n"
+        "--\\n"
+        "\\n"
+        "Separator under the pickable scene root (wSep) for VR helper geometry\\n"
+        "(line preview points, working plane); Gui.VR.rayPick() hits it. None when VR is off.");
+
+    add_varargs_method(
         "overlayDockNames",
         &VRSessionPy::overlayDockNames,
         "overlayDockNames() -> list of str\\n"
@@ -641,6 +650,20 @@ Py::Object VRSessionPy::guiRoot(const Py::Tuple&)
     }
     // wrap the existing Coin node as a pivy object (same pattern as
     // View3DInventorPy::getSceneGraph)
+    PyObject* proxy = Base::Interpreter()
+                          .createSWIGPointerObj("pivy.coin", "SoSeparator *",
+                                                static_cast<void*>(root), 1);
+    root->ref();
+    return Py::Object(proxy, true);
+}
+
+Py::Object VRSessionPy::pickRoot(const Py::Tuple&)
+{
+    CoinXRWidget* w = activeVrWidget();
+    SoSeparator* root = w ? w->vrPickRoot() : nullptr;
+    if (!root) {
+        return Py::None();
+    }
     PyObject* proxy = Base::Interpreter()
                           .createSWIGPointerObj("pivy.coin", "SoSeparator *",
                                                 static_cast<void*>(root), 1);

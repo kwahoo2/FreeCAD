@@ -23,6 +23,7 @@ The handlers register with INTERNAL_PRIORITY so user scripts (priority 0
 by default) can steal events from the internal logic.
 """
 
+import math
 import time
 
 import FreeCAD as App
@@ -55,6 +56,7 @@ _watcher = None      # slow QTimer detecting VR start/stop
 _last_tick = 0.0
 _started = False
 _menu_visible = False  # set by menus.py; movement pauses while the menu is open
+_floor_head_h = None   # head height above the world origin, captured on first floor lock
 
 
 def set_scheme(s):
@@ -81,11 +83,28 @@ def _rotation_to_quat(r):
     return (q[0], q[1], q[2], q[3])
 
 
+_world_listeners = []   # fn(delta_placement): called after W changes, delta = W_new * W_old^-1
+
+
+def add_world_listener(fn):
+    if fn not in _world_listeners:
+        _world_listeners.append(fn)
+
+
+def remove_world_listener(fn):
+    if fn in _world_listeners:
+        _world_listeners.remove(fn)
+
+
 def _apply_world_transform(placement):
+    old = _world_placement()
     Gui.VR.setWorldTransform(
         (placement.Base.x, placement.Base.y, placement.Base.z),
         _rotation_to_quat(placement.Rotation),
     )
+    delta = placement.multiply(old.inverse())
+    for fn in list(_world_listeners):
+        fn(delta)
 
 
 def _world_placement():
@@ -95,31 +114,24 @@ def _world_placement():
 
 
 def head_scene_pose():
-    """Head pose in scene space: M_cam = H * W (same as the C++ camera)."""
+    """Head pose in scene space == raw OpenXR stage pose (the world transform lives
+    in the scene graph, the camera uses the raw eye pose)."""
     head = Gui.VR.headPose()
     if head is None:
         return None
-    h = App.Placement(App.Vector(*head["position"]),
-                      _quat_to_rotation(head["orientation"]))
-    m = h.multiply(_world_placement())
-    return m.Base, m.Rotation
+    return (App.Vector(*head["position"]),
+            _quat_to_rotation(head["orientation"]))
 
 
 def controller_scene_pose(hand):
-    """Controller pose in scene space, same math as the C++ gizmo:
-    M_gizmo = M_cam * H^-1 * M_local with M_cam = H * W (H = head pose,
-    W = world transform). This keeps the controller fixed relative to the
-    head when the world transform changes (teleport / stick locomotion)."""
+    """Controller pose in scene space == raw OpenXR stage pose (same as the C++
+    gizmo); each eye's camera gets its own raw eye pose, so the gizmo appears
+    exactly at the physical hand in both eyes."""
     state = Gui.VR.controllerState(hand)
-    head = Gui.VR.headPose()
-    if state is None or head is None:
+    if state is None:
         return None
-    h = App.Placement(App.Vector(*head["position"]),
-                      _quat_to_rotation(head["orientation"]))
-    c = App.Placement(App.Vector(*state["position"]),
-                      _quat_to_rotation(state["orientation"]))
-    m = h.multiply(_world_placement()).multiply(h.inverse()).multiply(c)
-    return m.Base, m.Rotation
+    return (App.Vector(*state["position"]),
+            _quat_to_rotation(state["orientation"]))
 
 
 def _move_free(world, dt):
@@ -132,7 +144,9 @@ def _move_free(world, dt):
         if abs(sy) > DEADZONE:
             pose = controller_scene_pose(PRIMARY_HAND)
             con_z = pose[1].multVec(App.Vector(0, 0, 1))
-            world.Base = world.Base + con_z * (-sy * MOVE_SPEED * dt * user_mov_speed)
+            # W lives in the scene graph, so the world moves opposite to the
+            # viewer: workbench viewer step was -con_z*sy, world delta is +con_z*sy
+            world.Base = world.Base + con_z * (sy * MOVE_SPEED * dt * user_mov_speed)
             moved = True
 
     secondary = Gui.VR.controllerState(SECONDARY_HAND)
@@ -145,9 +159,12 @@ def _move_free(world, dt):
             con_x = pose[1].multVec(App.Vector(1, 0, 0))
             con_z = pose[1].multVec(App.Vector(0, 0, 1))
             center = pose[0]
-            padrot = (App.Rotation(con_x, -sy * ROT_SPEED * dt * user_rot_speed)
-                      * App.Rotation(con_z, -sx * ROT_SPEED * dt * user_rot_speed))
-            # transform p -> center + padrot * (p - center), i.e. combineLeft
+            # inverse of the workbench viewer rotation (Rx(-sy)*Rz(-sx) about the
+            # controller): (Rx*Rz)^-1 = Rz(+sx)*Rx(+sy)
+            # NB: App.Rotation(axis, angle) takes the angle in DEGREES
+            padrot = (App.Rotation(con_z, math.degrees(sx * ROT_SPEED * dt * user_rot_speed))
+                      * App.Rotation(con_x, math.degrees(sy * ROT_SPEED * dt * user_rot_speed)))
+            # transform p -> center + padrot * (p - center)
             t = App.Placement(center - padrot.multVec(center), padrot)
             world = t.multiply(world)
             moved = True
@@ -171,7 +188,9 @@ def _move_arch(world, dt):
         a = primary["actions"]
         sx, sy = a.get("stick_x", 0.0), a.get("stick_y", 0.0)
         if abs(sx) > DEADZONE or abs(sy) > DEADZONE:
-            step = App.Vector(sx * v.z * fm, sy * fm, -sx * v.x * fm)
+            # workbench moved the viewer by (sx*v.z, sy, -sx*v.x); the world
+            # in the scene graph must move the opposite way
+            step = App.Vector(-sx * v.z * fm, -sy * fm, sx * v.x * fm)
             world.Base = world.Base + step
             moved = True
 
@@ -180,10 +199,11 @@ def _move_arch(world, dt):
         a = secondary["actions"]
         sx, sy = a.get("stick_x", 0.0), a.get("stick_y", 0.0)
         if abs(sx) > DEADZONE or abs(sy) > DEADZONE:
-            step = App.Vector(-sy * v.x * fm, 0.0, -sy * v.z * fm)
+            step = App.Vector(sy * v.x * fm, 0.0, sy * v.z * fm)
             world.Base = world.Base + step
-            angle = -sx * ROT_SPEED * dt * user_rot_speed
-            rot = App.Rotation(App.Vector(0, 1, 0), angle)
+            # viewer yawed by -sx about the head -> world yaws by +sx about the head
+            angle = sx * ROT_SPEED * dt * user_rot_speed  # radians
+            rot = App.Rotation(App.Vector(0, 1, 0), math.degrees(angle))
             t = App.Placement(t_hmd - rot.multVec(t_hmd), rot)
             world = t.multiply(world)
             moved = True
@@ -191,18 +211,22 @@ def _move_arch(world, dt):
 
 
 def _apply_floor_lock(world):
-    """Keep the world yaw-only and the head at its stage height."""
+    """Keep the world yaw-only and the head at a constant height above the world
+    origin (world transform lives in the scene graph, so its translation is in
+    stage space)."""
     import math
     head = Gui.VR.headPose()
-    r_hmd = _quat_to_rotation(head["orientation"])
     t_hmd = App.Vector(*head["position"])
     q = world.Rotation.Q  # (x, y, z, w)
     x, y, z, w = q
     # yaw (rotation around Y) extracted from the quaternion
     yaw = math.atan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (y * y + x * x))
-    world.Rotation = App.Rotation(App.Vector(0, 1, 0), yaw)
-    cam_y = (t_hmd + r_hmd.multVec(world.Base)).y
-    world.Base.y += t_hmd.y - cam_y
+    world.Rotation = App.Rotation(App.Vector(0, 1, 0), math.degrees(yaw))  # yaw is radians
+    # keep the floor (world origin) at a constant height below the head
+    global _floor_head_h
+    if _floor_head_h is None:
+        _floor_head_h = t_hmd.y - world.Base.y
+    world.Base.y = t_hmd.y - _floor_head_h
     return world
 
 

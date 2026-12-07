@@ -49,26 +49,39 @@ INTERNAL_PRIORITY = locomotion.INTERNAL_PRIORITY
 
 # scene <-> document conversion (rotation X(-90deg) + scale 0.001, see module doc)
 WORK_SCALE = 0.001
-_ROT_X_90 = App.Rotation(App.Vector(1, 0, 0), math.pi / 2)    # scene -> doc rotation
-_ROT_X_M90 = App.Rotation(App.Vector(1, 0, 0), -math.pi / 2)  # doc -> scene rotation
+# NB: App.Rotation(axis, angle) takes the angle in DEGREES
+_ROT_X_90 = App.Rotation(App.Vector(1, 0, 0), 90.0)    # scene -> doc rotation
+_ROT_X_M90 = App.Rotation(App.Vector(1, 0, 0), -90.0)  # doc -> scene rotation
 
 
 def scene_to_doc_pnt(v):
-    """App.Vector in scene space -> App.Vector in document (mm) space."""
-    return App.Vector(v.x / WORK_SCALE, -v.z / WORK_SCALE, v.y / WORK_SCALE)
+    """App.Vector in scene space (= OpenXR stage space; the world transform W is
+    inside the scene graph) -> App.Vector in document (mm) space."""
+    w = locomotion._world_placement().inverse()
+    p = w.multVec(v)
+    return App.Vector(p.x / WORK_SCALE, -p.z / WORK_SCALE, p.y / WORK_SCALE)
 
 
 def doc_to_scene_pnt(v):
-    return App.Vector(v.x * WORK_SCALE, v.z * WORK_SCALE, -v.y * WORK_SCALE)
+    w = locomotion._world_placement()
+    p = w.multVec(App.Vector(v.x * WORK_SCALE, v.z * WORK_SCALE, -v.y * WORK_SCALE))
+    return p
 
 
 def scene_to_doc_placement(pos, rot):
-    """Scene-space position/rotation (App types) -> App.Placement in doc space."""
-    return App.Placement(scene_to_doc_pnt(pos), _ROT_X_90.multiply(rot))
+    """Stage-space position/rotation (App types) -> App.Placement in doc space.
+    Both the position AND the rotation go through the world transform W."""
+    w = locomotion._world_placement()
+    q = w.Rotation.Q
+    w_rot_inv = App.Rotation(-q[0], -q[1], -q[2], q[3])  # conjugate = inverse
+    rot_doc = _ROT_X_90.multiply(w_rot_inv.multiply(rot))
+    return App.Placement(scene_to_doc_pnt(pos), rot_doc)
 
 
 def doc_to_scene_placement(plac):
-    return doc_to_scene_pnt(plac.Base), _ROT_X_M90.multiply(plac.Rotation)
+    w = locomotion._world_placement()
+    rot_stage = w.Rotation.multiply(_ROT_X_M90.multiply(plac.Rotation))
+    return doc_to_scene_pnt(plac.Base), rot_stage
 
 
 class InteractMode(Enum):
@@ -198,6 +211,7 @@ _tick_timer = None
 _watcher = None
 _started = False
 _gui_root = None
+_pick_root = None
 _prev_trig = 0.0       # previous analog trigger value of the secondary hand
 
 
@@ -213,6 +227,8 @@ def set_status(text):
 
 def notify_menu_opened():
     """Called by menus.py when the main menu opens: finish any open building."""
+    if _ray is not None:
+        _ray.hide()
     if _geo_prev is not None:
         _geo_prev.clean_polyline_preview()
         _geo_prev.clean_feature_preview()
@@ -226,15 +242,14 @@ def _teleport():
     hit = world_pick(origin, direction)
     if not hit:
         return
-    point = hit["point"]
+    point = hit["point"]  # stage space (world transform is inside the scene graph)
     head = Gui.VR.headPose()
-    r_hmd = locomotion._quat_to_rotation(head["orientation"])
     t_hmd = App.Vector(*head["position"])
     world = locomotion._world_placement()
-    cam = t_hmd + r_hmd.multVec(world.Base)
-    t_teleport = App.Vector(point[0], point[1], point[2]) - cam \
-        + App.Vector(0, head["position"][1], 0)
-    new_world = world.multiply(App.Placement(t_teleport, App.Rotation()))
+    # move the world so the hit point ends up right below the head
+    target = t_hmd - App.Vector(0, head["position"][1], 0)
+    t_teleport = target - App.Vector(point[0], point[1], point[2])
+    new_world = App.Placement(t_teleport, App.Rotation()).multiply(world)
     locomotion._apply_world_transform(new_world)
 
 
@@ -345,7 +360,12 @@ def _interact_select_mode(trig, just_pressed, just_released):
         return
     pose = controller_scene_pose(SECONDARY_HAND)
     con_plac_doc = scene_to_doc_placement(*pose)
-    _ray.show()
+    # while the trigger is held the ray stays visible and follows the controller
+    # so the user can move it onto the edit-menu buttons (the menu itself hides
+    # on release, like the workbench)
+    if trig >= 0.5:
+        _ray.show()
+        _ray.update(origin, direction)   # branches below may override the end point
     menu_picked, tail, tex, menu_point = (None, None, None, None)
     if _edit_menu is not None:
         menu_picked, tail, tex, menu_point = _pick_menu(
@@ -363,6 +383,7 @@ def _interact_select_mode(trig, just_pressed, just_released):
             docInter.select_object(con_plac_doc, _view(), picked_doc)
             sel = docInter.get_sel_vec()
             if sel is not None:
+                _ray.show()
                 _ray.make_green()
                 p_scene = doc_to_scene_pnt(sel)
                 _ray.update(origin, direction, p_scene)
@@ -377,6 +398,7 @@ def _interact_select_mode(trig, just_pressed, just_released):
             # start editing only if the menu wasn't accidentally hit
             docInter.set_start_edit(con_plac_doc, _view())
         elif trig >= 0.5 and not menu_picked:
+            _ray.show()
             s_pnt = docInter.update_edit_transf(con_plac_doc)
             if s_pnt is not None:
                 p_scene = doc_to_scene_pnt(s_pnt)
@@ -389,6 +411,7 @@ def _interact_select_mode(trig, just_pressed, just_released):
                 if edit_mode is not docInter.EditMode.NONE:
                     _geo_prev.set_feature_label(edit_mode.name, length, SbVec3f(p_scene.x, p_scene.y, p_scene.z))
     if just_released:
+        _ray.hide()
         _geo_prev.clean_feature_preview()  # hide the label
         if menu_picked:
             widget = _edit_menu.find_picked_widget(tail, tex)
@@ -405,7 +428,7 @@ def _interact_select_mode(trig, just_pressed, just_released):
             world_pick(origin, direction, max_dist=1.0)
 
 
-def _interact_drag_mode(trig, just_pressed):
+def _interact_drag_mode(trig, just_pressed, just_released):
     origin, direction = ray_from_controller(SECONDARY_HAND)
     if origin is None:
         return
@@ -421,19 +444,21 @@ def _interact_drag_mode(trig, just_pressed):
         docInter.select_object(con_plac_doc, _view(), picked_doc)
         sel = docInter.get_sel_vec()
         if sel is not None:
+            _ray.show()
             _ray.make_green()
             _ray.update(origin, direction, doc_to_scene_pnt(sel))
     elif trig >= 0.5:
+        _ray.show()
+        _ray.update(origin, direction)
         s_pnt = docInter.drag_object(con_plac_doc)
         if s_pnt is not None:
             _ray.update(origin, direction, doc_to_scene_pnt(s_pnt))
     else:
-        _ray.make_red()
-        _ray.show()
+        _ray.hide()
         world_pick(origin, direction, max_dist=1.0)
 
 
-def _interact_working_plane(trig):
+def _interact_working_plane(trig, just_released=False):
     origin, direction = ray_from_controller(SECONDARY_HAND)
     if origin is None:
         return
@@ -458,7 +483,7 @@ def _interact_working_plane(trig):
         _geo_prev.update_working_plane(
             SbVec3f(point.x, point.y, point.z), SbRotation(rot.Q))
     else:
-        _ray.update(origin, direction)
+        _ray.hide()
         _geo_prev.make_plane_pickable(True)
 
 
@@ -502,16 +527,16 @@ def _tick():
     elif mode == InteractMode.SELECT_MODE:
         _interact_select_mode(trig, just_pressed, just_released)
     elif mode == InteractMode.DRAG_MODE:
-        _interact_drag_mode(trig, just_pressed)
+        _interact_drag_mode(trig, just_pressed, just_released)
     elif mode == InteractMode.WORKING_PLANE:
-        _interact_working_plane(trig)
+        _interact_working_plane(trig, just_released)
 
 
 # --- session start/stop -----------------------------------------------------------
 
 
 def _start():
-    global _ray, _geo_prev, _status_label, _tick_timer, _started, _gui_root, _prev_trig
+    global _ray, _geo_prev, _status_label, _tick_timer, _started, _gui_root, _prev_trig, _pick_root
     if _started:
         return
     root = Gui.VR.guiRoot()
@@ -524,8 +549,12 @@ def _start():
     _ray = pickingRay()
     root.addChild(_ray.get_scenegraph())
 
+    # preview geometry goes under wSep (pickRoot) so Gui.VR.rayPick() can hit
+    # the polyline snap points and the working plane; still stage space
+    global _pick_root
+    _pick_root = Gui.VR.pickRoot() or root
     _geo_prev = prCoin.coinPreview()
-    root.addChild(_geo_prev.get_scenegraph())
+    _pick_root.addChild(_geo_prev.get_scenegraph())
 
     from menu import labelWidget
     _status_label = labelWidget("label", "Pick teleport destination", 0.2)
@@ -539,6 +568,14 @@ def _start():
 
     Gui.VR.addEventHandler(_on_trigger_released, event="trigger_released",
                            priority=INTERNAL_PRIORITY)
+    locomotion.add_world_listener(_on_world_delta)
+
+
+def _on_world_delta(delta):
+    """The world transform changed (stick/teleport): re-anchor the preview
+    geometry so it stays glued to the world instead of the view."""
+    if _geo_prev is not None:
+        _geo_prev.transform_all(delta)
 
 
 def _stop():
@@ -550,20 +587,22 @@ def _stop():
         Gui.VR.removeEventHandler(_on_trigger_released)
     except ValueError:
         pass
+    locomotion.remove_world_listener(_on_world_delta)
     if _tick_timer is not None:
         _tick_timer.stop()
         _tick_timer = None
     if _gui_root is not None:
         if _ray is not None:
             _gui_root.removeChild(_ray.get_scenegraph())
-        if _geo_prev is not None:
-            _gui_root.removeChild(_geo_prev.get_scenegraph())
+        if _geo_prev is not None and _pick_root is not None:
+            _pick_root.removeChild(_geo_prev.get_scenegraph())
         if _status_label is not None:
             _gui_root.removeChild(_status_label.get_scenegraph())
     _ray = None
     _geo_prev = None
     _status_label = None
     _gui_root = None
+    _pick_root = None
 
 
 def _watch():

@@ -125,7 +125,9 @@
 #include <Inventor/nodes/SoCube.h>
 #include <Inventor/nodes/SoSwitch.h>
 #include <Inventor/nodes/SoTransform.h>
+#include <Inventor/nodes/SoMatrixTransform.h>
 #include <Inventor/actions/SoRayPickAction.h>
+#include <Inventor/actions/SoGLRenderAction.h>
 #include <Inventor/SoPickedPoint.h>
 
 namespace Gui { class VRQtOverlay; }
@@ -158,11 +160,18 @@ class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
     SoRotation *conRotat[2];
     SbRotation hmdrot;
     SbVec3f hmdpos;
-    SoTransform *worldTransform;
+    // SoMatrixTransform (not SoTransform): its matrix is used verbatim, while
+    // SoTransform::setMatrix decomposes into fields which recompose as R*T
+    SoMatrixTransform *worldTransform;
+    SoSeparator *worldSep;   // worldTransform + document scene, child of wSep
+    SbVec3f lastWorldPos {0.0f, 0.0f, 0.0f};   // cached T*R world transform (matrix-exact)
+    SbRotation lastWorldRot = SbRotation::identity();
     QSurfaceFormat oldFormat;
     // GUI root (VR menus, picking ray visuals, labels) filled from Python (Mod/VR)
     // via Gui.VR.guiRoot(); added to both eyes' sGrp
     SoSeparator *conMenuSep;
+    SoSeparator *vrPickSep;   // pickable VR helpers (line preview points, working plane),
+                               // child of wSep so vrRayPick() sees them; stage space
 
 
     bool quit{ false };
@@ -295,6 +304,7 @@ public:
     // GUI root separator (VR menus, ray visuals, labels) to be filled from Python
     // (Mod/VR) and exposed as Gui.VR.guiRoot(); nullptr when VR is off.
     SoSeparator* vrGuiRoot() { return xrSessionStarted ? conMenuSep : nullptr; }
+    SoSeparator* vrPickRoot() { return xrSessionStarted ? vrPickSep : nullptr; }
     // show/hide the fallback cube controller gizmos (hidden when real controller
     // models are drawn from Python)
     void vrSetGizmoVisible(bool visible);

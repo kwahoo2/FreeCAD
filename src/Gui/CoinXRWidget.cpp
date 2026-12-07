@@ -201,7 +201,7 @@ void CoinXRWidget::setBackgroundColor(const SbColor &Col)
 
 void CoinXRWidget::setSceneGraph(SoNode *sceneGraph)
 {
-    wSep->replaceChild(scene, sceneGraph);
+    worldSep->replaceChild(scene, sceneGraph);
     scene = sceneGraph;
 }
 
@@ -1000,6 +1000,8 @@ void CoinXRWidget::prepareControls()
 void CoinXRWidget::prepareScene()
 {
     m_sceneManager = new SoSceneManager();
+    // needed for semi-transparent materials (working plane preview)
+    m_sceneManager->getGLRenderAction()->setTransparencyType(SoGLRenderAction::BLEND);
     vpReg = SbViewportRegion(static_cast<short>(m_nRenderWidth), static_cast<short>(m_nRenderHeight));
     m_sceneManager->setViewportRegion(vpReg);
     m_sceneManager->setBackgroundColor(SbColor(.0f, .0f, .8f));
@@ -1032,9 +1034,15 @@ void CoinXRWidget::prepareScene()
     scene = new SoSeparator(0); // Placeholder.
 
     wSep = new SoSeparator;
-    worldTransform = new SoTransform(); //use for navigation in the world
-    //wSep->addChild(worldTransform);
-    wSep->addChild(scene);
+    worldSep = new SoSeparator;
+    worldTransform = new SoMatrixTransform(); //use for navigation in the world
+    worldSep->addChild(worldTransform); // world transform lives in the scene graph: the
+    // camera and the controller gizmos then use the raw per-eye / per-hand OpenXR
+    // poses and stay stereo-consistent by construction (scene space == stage space)
+    worldSep->addChild(scene); // the document scene is INSIDE the world transform
+    wSep->addChild(worldSep);
+    vrPickSep = new SoSeparator;  // pickable VR helpers (line preview, working plane)
+    wSep->addChild(vrPickSep);
 
     conMenuSep = new SoSeparator;
 
@@ -1162,15 +1170,21 @@ void CoinXRWidget::vrQueueEvents(const std::vector<std::pair<std::string, int>>&
 void CoinXRWidget::vrSetWorldTransform(const SbVec3f& translation, const SbRotation& rotation)
 {
     std::lock_guard<std::mutex> lock(vrMutex);
-    worldTransform->translation.setValue(translation);
-    worldTransform->rotation.setValue(rotation);
+    // The node lives in the scene graph, so its MATRIX must be T(t)*R(r), i.e.
+    // p -> R*p + t (same convention as App.Placement). NB: SbMatrix T.multRight(R)
+    // would give R*T, so use setTransform() which builds T*R.
+    SbMatrix m;
+    m.setTransform(translation, rotation, SbVec3f(1.0f, 1.0f, 1.0f));
+    worldTransform->matrix.setValue(m); // SoMatrixTransform: matrix field used verbatim
+    lastWorldPos = translation;
+    lastWorldRot = rotation;
 }
 
 void CoinXRWidget::vrGetWorldTransform(SbVec3f& translation, SbRotation& rotation)
 {
     std::lock_guard<std::mutex> lock(vrMutex);
-    translation = worldTransform->translation.getValue();
-    rotation = worldTransform->rotation.getValue();
+    translation = lastWorldPos;
+    rotation = lastWorldRot;
 }
 
 void CoinXRWidget::vrFillHeadSnapshot()
@@ -1245,12 +1259,6 @@ void CoinXRWidget::vrFillActionMaps(uint32_t i,
     }
 }
 
-static SbVec3f rotVec(const SbRotation& r, const SbVec3f& v)
-{
-    SbVec3f out;
-    r.multVec(v, out);
-    return out;
-}
 
 void CoinXRWidget::updateXrViews()
 {
@@ -1266,17 +1274,11 @@ void CoinXRWidget::updateXrViews()
         //Base::Console().warning("Hmd location: %f %f %f\n",
          //                       hmdpos[0], hmdpos[1], hmdpos[2]);
 
-        // Camera pose = H * W (head pose composed with the world transform).
-        // Computed with plain SbRotation/SbVec3f math (T(t)R(r) convention) to avoid
-        // SbMatrix/SoTransform field-convention pitfalls: the matrix translation is
-        // t_h + R_h * t_w, the rotation is R_h * R_w.
-        SbRotation wRot = worldTransform->rotation.getValue();
-        SbVec3f wPos = worldTransform->translation.getValue();
-        SbRotation cRot = hmdrot * wRot;
-        SbVec3f cPos = hmdpos + rotVec(hmdrot, wPos);
-
-        camera[eyeIndex]->orientation.setValue(cRot);
-        camera[eyeIndex]->position.setValue(cPos);
+        // Camera pose = raw per-eye OpenXR pose. The world transform lives in the
+        // scene graph (wSep), so no composition is needed here and both eyes stay
+        // stereo-consistent by construction.
+        camera[eyeIndex]->orientation.setValue(hmdrot);
+        camera[eyeIndex]->position.setValue(hmdpos);
 
         float pfLeft = tan(viewState.fov.angleLeft);
         float pfRight = tan(viewState.fov.angleRight);
@@ -1340,26 +1342,11 @@ void CoinXRWidget::updateXrControls()
 
 
 
-        // Gizmo pose in scene space: M_gizmo = M_cam * H^-1 * M_local, with M_cam = H * W
-        // the camera pose (H = head pose, W = world transform). This keeps the gizmo fixed
-        // relative to the head when W changes (teleport / stick locomotion); combining the
-        // local pose directly with W (M_local * W) would make the controllers drift with the
-        // world instead of staying at the physical hand position.
-        // Plain SbRotation/SbVec3f math, T(t)R(r) convention:
-        SbRotation wRot = worldTransform->rotation.getValue();
-        SbVec3f wPos = worldTransform->translation.getValue();
-        SbRotation hInv = hmdrot.inverse();
-        // X = H^-1 * C_local
-        SbVec3f xPos = rotVec(hInv, conpos[i] - hmdpos);
-        SbRotation xRot = hInv * conrot[i];
-        // A = H * W  (camera pose)
-        SbVec3f aPos = hmdpos + rotVec(hmdrot, wPos);
-        SbRotation aRot = hmdrot * wRot;
-        // M_gizmo = A * X
-        SbVec3f gPos = aPos + rotVec(aRot, xPos);
-        SbRotation gRot = aRot * xRot;
-        conTrans[i]->translation.setValue(gPos);
-        conRotat[i]->rotation.setValue(gRot);
+        // Gizmo pose = raw controller pose in stage space. The scene graph (incl. the
+        // world transform) is in stage space too, and each eye's camera uses its raw
+        // eye pose, so the gizmo appears exactly at the physical hand in both eyes.
+        conTrans[i]->translation.setValue(conpos[i]);
+        conRotat[i]->rotation.setValue(conrot[i]);
 
 
         vrFillControllerSnapshot(i, conpos[i], conrot[i], poseState.isActive != 0);

@@ -69,6 +69,7 @@ public:
     Py::Object simulateEvent(const Py::Tuple&);     // simulateEvent(name, hand) -- testing without hardware
     Py::Object rayPick(const Py::Tuple&);           // rayPick(origin, direction) -> {'point': (x,y,z)} or None
     Py::Object guiRoot(const Py::Tuple&);           // guiRoot() -> pivy SoSeparator for VR menus/GUI, or None
+    Py::Object pickRoot(const Py::Tuple&);         // pickRoot() -> pivy SoSeparator under wSep (ray-pickable VR helpers), or None
     Py::Object setControllerGizmosVisible(const Py::Tuple&); // setControllerGizmosVisible(bool)
     Py::Object overlayDockNames(const Py::Tuple&);   // overlayDockNames() -> [str]
     Py::Object overlayAdd(const Py::Tuple&);         // overlayAdd(name) -> index

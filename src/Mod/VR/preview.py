@@ -114,6 +114,26 @@ class coinPreview:
     def get_scenegraph(self):
         return self.prev_sep
 
+    def transform_all(self, delta):
+        """Re-anchor all stored geometry when the world transform changes.
+        delta maps old stage coords -> new stage coords (W_new * W_old^-1);
+        the preview lives in stage space but must stay glued to the world."""
+        import FreeCAD as App
+        for prop in (self.pline_vtxs, self.pnt_vtxs):
+            n = prop.vertex.getNum()
+            for i in range(n):
+                v = prop.vertex[i]
+                nv = delta.multVec(App.Vector(v[0], v[1], v[2]))
+                prop.vertex.set1Value(i, nv.x, nv.y, nv.z)
+        t = self.plane_transform.translation.getValue()
+        nt = delta.multVec(App.Vector(t[0], t[1], t[2]))
+        self.plane_transform.translation.setValue(SbVec3f(nt.x, nt.y, nt.z))
+        import math
+        ax, ang = self.plane_transform.rotation.getValue().getAxisAngle()  # (SbVec3f, radians)
+        old_rot = App.Rotation(App.Vector(ax[0], ax[1], ax[2]), math.degrees(ang))
+        nr = delta.Rotation.multiply(old_rot)
+        self.plane_transform.rotation.setValue(SbRotation(nr.Q))
+
     def update_hmd(self, hmd_rot, hmd_pos):
         """hmd_rot/hmd_pos: head pose in scene space (world transform applied)."""
         self.hmdrot_glob = hmd_rot
