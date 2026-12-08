@@ -7,6 +7,8 @@
 # interaction.py (the XR scene graph applies rotation X(-90deg) + scale 0.001,
 # same as the workbench's doc_xr_transform).
 
+import math
+
 import FreeCAD as App
 import FreeCADGui as Gui
 import Part
@@ -41,6 +43,205 @@ sel_pnt = App.Vector()  # selection point
 obj_plac_at_sel = App.Placement()
 draggable_obj_plac_at_sel = App.Placement()
 con_plac_at_sel = App.Placement()
+# Assembly solver dragging (drag mode): the assembly owning the dragged part,
+# the Fixed-joint bundle root actually passed to dragPartToPlacement(), and
+# the grab point in that root's local coordinates
+drag_asm = None
+drag_root = None
+grab_point_local = None
+# world (point, unit axis) of the root's drive joint, used when the root's
+# origin is locked onto the joint axis (door hinge, vise rod): the root is then
+# rotated about that axis so the grab point follows the controller
+drag_axis = None
+# True -> rotate the root about drag_axis; False -> position-steer the grab point
+drag_rot = False
+
+
+def _fixed_bundle_members(doc, asm, part):
+    """All parts rigidly (Fixed-joint) connected to `part`, including `part`."""
+    members = {part.Name: part}
+    queue = [part]
+    while queue:
+        p = queue.pop(0)
+        try:
+            joints = asm.getJointsOfPart(p)
+        except Exception:
+            continue
+        for j in joints:
+            if getattr(j, 'JointType', '') != 'Fixed':
+                continue
+            for ref_name in ('Reference1', 'Reference2'):
+                ref = getattr(j, ref_name, None)
+                if not ref:
+                    continue
+                robj = ref[0]
+                if isinstance(robj, str):
+                    robj = doc.getObject(robj)
+                if robj is not None and robj.Name not in members:
+                    members[robj.Name] = robj
+                    queue.append(robj)
+    return list(members.values())
+
+
+def _find_assembly_of(doc, obj):
+    """The AssemblyObject whose Group contains obj (directly or via a nested
+    container such as a Body), or None."""
+    top = obj
+    try:
+        g = obj.getParentGeoFeatureGroup()
+        while g is not None:
+            top = g
+            g = g.getParentGeoFeatureGroup()
+    except Exception:
+        pass
+    for o in doc.Objects:
+        if o.TypeId == 'Assembly::AssemblyObject' and hasattr(o, 'Group'):
+            try:
+                if obj in o.Group or top in o.Group:
+                    return o
+            except Exception:
+                pass
+    return None
+
+
+def _assembly_drag_root(doc, asm, part):
+    """The part to hand to dragPartToPlacement(): within a Fixed-joint bundle the
+    member that also has a non-Fixed joint (e.g. the door, not its handle)."""
+    best = part
+    best_score = -1
+    for m in _fixed_bundle_members(doc, asm, part):
+        try:
+            jts = asm.getJointsOfPart(m)
+        except Exception:
+            jts = []
+        score = sum(1 for j in jts if getattr(j, 'JointType', '') != 'Fixed')
+        if score > best_score:
+            best_score = score
+            best = m
+    return best
+
+
+def _joint_axis_from_geometry(root, joint):
+    """World (point, unit axis) of a revolute/cylindrical/screw joint, taken
+    from the circular edge or cylindrical face referenced on `root` (more
+    reliable than the joint's Placement1/2 conventions). None on failure."""
+    try:
+        for ref_name in ('Reference1', 'Reference2'):
+            ref = getattr(joint, ref_name, None)
+            if not ref:
+                continue
+            robj = ref[0]
+            if isinstance(robj, str):
+                robj = App.ActiveDocument.getObject(robj)
+            if robj is not root:
+                continue
+            subs = ref[1] if len(ref) > 1 else []
+            for sub in subs:
+                if not isinstance(sub, str):
+                    continue
+                shape = getattr(root, 'Shape', None)
+                if shape is None:
+                    continue
+                if sub.startswith('Edge'):
+                    idx = int(sub[4:]) - 1
+                    curve = shape.Edges[idx].Curve
+                    if hasattr(curve, 'Axis'):
+                        c = shape.Edges[idx].Curve.Center
+                        return (root.Placement.multVec(App.Vector(c.x, c.y, c.z)),
+                                root.Placement.Rotation.multVec(App.Vector(curve.Axis)))
+                elif sub.startswith('Face'):
+                    idx = int(sub[4:]) - 1
+                    surf = shape.Faces[idx].Surface
+                    if hasattr(surf, 'Axis'):
+                        c = surf.Center
+                        return (root.Placement.multVec(App.Vector(c.x, c.y, c.z)),
+                                root.Placement.Rotation.multVec(App.Vector(surf.Axis)))
+    except Exception:
+        pass
+    return None
+
+
+def _is_grounded(doc, obj):
+    """True if obj has a GroundedJoint (locked to the world)."""
+    for o in doc.Objects:
+        pr = getattr(o, 'Proxy', None)
+        if pr is not None and type(pr).__name__ == 'GroundedJoint':
+            if getattr(o, 'ObjectToGround', None) is obj:
+                return True
+    return False
+
+
+def _joint_refs(doc, j):
+    refs = []
+    for ref_name in ('Reference1', 'Reference2'):
+        ref = getattr(j, ref_name, None)
+        if ref:
+            robj = ref[0]
+            if isinstance(robj, str):
+                robj = doc.getObject(robj)
+            refs.append(robj)
+    return refs
+
+
+def _joint_axis(doc, part, j):
+    ax = _joint_axis_from_geometry(part, j)
+    if ax is not None:
+        return ax
+    refs = _joint_refs(doc, j)
+    if len(refs) == 2 and part in refs:
+        plc = getattr(j, 'Placement1' if refs[0] is part else 'Placement2', None)
+        if plc is not None:
+            jcs_world = part.Placement * plc
+            return jcs_world.Base, jcs_world.Rotation.multVec(App.Vector(0, 0, 1))
+    return None
+
+
+def _drive_axis(doc, asm, root, max_depth=3):
+    """World (point, unit axis) of a joint that fixes a rotation axis in the
+    world: BFS from `root` over non-Fixed joints, first joint whose other side
+    is grounded wins (door hinge, vise screw thread). None if there is none
+    nearby (e.g. a free robot arm chain -> position steering is used)."""
+    seen = {root.Name}
+    queue = [(root, 0)]
+    while queue:
+        part, depth = queue.pop(0)
+        if depth >= max_depth:
+            continue
+        try:
+            joints = asm.getJointsOfPart(part)
+        except Exception:
+            continue
+        for j in joints:
+            if getattr(j, 'JointType', '') == 'Fixed':
+                continue
+            refs = _joint_refs(doc, j)
+            if len(refs) != 2 or part not in refs:
+                continue
+            other = refs[0] if refs[1] is part else refs[1]
+            if other is None:
+                continue
+            if _is_grounded(doc, other):
+                # take the axis geometry from the grounded side's reference
+                # (e.g. base.Edge18, hinge.Edge2) - it lies on the world-fixed axis
+                ax = _joint_axis(doc, other, j)
+                if ax is not None:
+                    return ax
+            if other.Name not in seen:
+                seen.add(other.Name)
+                queue.append((other, depth + 1))
+    return None
+
+
+def _origin_on_axis(root, axis, eps=5.0):
+    """True if the root's origin lies on the given world axis line (mm). Then
+    position steering cannot move the origin sideways (door hinge, vise rod
+    through the screw) and the root must be rotated about the axis instead."""
+    if axis is None:
+        return False
+    A, u = axis
+    d = root.Placement.Base - A
+    off = d - u * d.dot(u)
+    return off.Length < eps
 
 polyline_cnt = 0
 cube_cnt = 0
@@ -145,6 +346,15 @@ def select_object(con_plac, view, point_coords=None):
     info = view.getObjectInfoRay(vec_start, vec_dir)
     if (info):
         sect_pt = info['PickedPoint']
+        if sect_pt.x != sect_pt.x or sect_pt.y != sect_pt.y or sect_pt.z != sect_pt.z:
+            # NaN picked point (e.g. hit on a curve/axis): fall back to the
+            # hit object's bounding box center in document coordinates
+            hit_obj = doc.getObject(info['Object'])
+            if hit_obj is not None and hasattr(hit_obj, 'Shape'):
+                bb = hit_obj.Shape.BoundBox
+                sect_pt = App.Vector((bb.XMin + bb.XMax) / 2,
+                                     (bb.YMin + bb.YMax) / 2,
+                                     (bb.ZMin + bb.ZMax) / 2)
         Gui.Selection.addSelection(
             info['Document'],
             info['Object'],
@@ -154,6 +364,12 @@ def select_object(con_plac, view, point_coords=None):
             sect_pt.z)
         global curr_sel, curr_obj, sel_pnt, curr_draggable_obj
         global con_plac_at_sel, obj_plac_at_sel, draggable_obj_plac_at_sel
+        global drag_asm, drag_root, grab_point_local, drag_axis, drag_rot
+        drag_asm = None
+        drag_root = None
+        grab_point_local = None
+        drag_axis = None
+        drag_rot = False
         curr_sel = info
         curr_obj = doc.getObject(info['Object'])
         sel_pnt = sect_pt
@@ -188,12 +404,11 @@ def select_object(con_plac, view, point_coords=None):
                 # find the first non-assembly object
                 for s in sub_obj:
                     o = doc.getObject(s)
-                    if o:
-                        if o.TypeId != 'Assembly::AssemblyObject' and hasattr(
-                                o, 'Placement'):
-                            curr_draggable_obj = o
-                            draggable_obj_plac_at_sel = o.Placement
-                            return
+                    if o and o.TypeId != 'Assembly::AssemblyObject' and hasattr(
+                            o, 'Placement'):
+                        curr_draggable_obj = o
+                        draggable_obj_plac_at_sel = o.Placement
+                        break
             else:
                 if hasattr(p_obj, 'Placement'):
                     curr_draggable_obj = p_obj
@@ -201,22 +416,42 @@ def select_object(con_plac, view, point_coords=None):
                 else:
                     for s in sub_obj:
                         o = doc.getObject(s)
-                        if o:
-                            if hasattr(o, 'Placement'):
-                                curr_draggable_obj = o
-                                draggable_obj_plac_at_sel = o.Placement
-                                return
+                        if o and hasattr(o, 'Placement'):
+                            curr_draggable_obj = o
+                            draggable_obj_plac_at_sel = o.Placement
+                            break
         elif hasattr(curr_obj, 'Placement'):
             curr_draggable_obj = curr_obj
             draggable_obj_plac_at_sel = curr_obj.Placement
+        # if the draggable object is a part of an Assembly, drag it through the
+        # assembly solver: use the Fixed-joint bundle root (e.g. the door, not
+        # its handle) and the grab point in that root's local coordinates
+        if curr_draggable_obj is not None:
+            asm = _find_assembly_of(doc, curr_draggable_obj)
+            if asm is not None and hasattr(asm, 'dragPartToPlacement'):
+                drag_asm = asm
+                drag_root = _assembly_drag_root(doc, asm, curr_draggable_obj)
+                grab_point_local = drag_root.Placement.inverse().multVec(sect_pt)
+                drag_axis = _drive_axis(doc, asm, drag_root)
+                # if the root's origin is locked onto a world-fixed joint axis
+                # (door hinge, vise rod), position steering cannot move it -
+                # rotate the root about that axis instead; but a grounded root
+                # (e.g. a robot arm-tip locked in place) is dragged by position
+                drag_rot = _origin_on_axis(drag_root, drag_axis) \
+                    and not _is_grounded(doc, drag_root)
 
 
 def clear_selection():
     Gui.Selection.clearSelection()
-    global curr_sel, curr_obj, curr_draggable_obj
+    global curr_sel, curr_obj, curr_draggable_obj, drag_asm, drag_root, grab_point_local, drag_axis, drag_rot
     curr_obj = None
     curr_sel = None
     curr_draggable_obj = None
+    drag_asm = None
+    drag_root = None
+    grab_point_local = None
+    drag_axis = None
+    drag_rot = False
 
 
 def deselect_body():
@@ -248,6 +483,46 @@ def drag_object(con_plac):
     old_con_plac = con_plac_at_sel
     # transformation between two controller poses
     plt_con = con_plac * old_con_plac.inverse()
+    # if the dragged object belongs to an assembly, let the assembly solver move
+    # the whole jointed chain: pull the grab point (doc coords) to where the
+    # controller carries it; the solver snaps to the nearest feasible placement,
+    # so controller motion that is not exactly along the joint arc still works
+    if drag_asm is not None and drag_root is not None \
+            and hasattr(drag_asm, 'dragPartToPlacement'):
+        try:
+            tgt_pnt = plt_con * sel_pnt  # grab point carried by the controller (doc coords)
+            if drag_rot and drag_axis is not None:
+                # the root's origin is locked onto the joint axis, so position
+                # steering cannot move it (door hinge, vise rod): rotate the root
+                # about the drive joint axis by the angle the grab point sweeps
+                A, u = drag_axis
+                P = drag_root.Placement
+                g_world = P.multVec(grab_point_local)
+                v0 = g_world - A
+                v0 = v0 - u * v0.dot(u)
+                v1 = tgt_pnt - A
+                v1 = v1 - u * v1.dot(u)
+                n0 = v0.Length
+                n1 = v1.Length
+                if n0 > 1e-6 and n1 > 1e-6:
+                    cos_t = max(-1.0, min(1.0, (v0 * v1) / (n0 * n1)))
+                    sin_t = u.dot(v0.cross(v1)) / (n0 * n1)
+                    theta = math.atan2(sin_t, cos_t)
+                    rot = App.Rotation(u, math.degrees(theta))
+                    tgt = App.Placement(rot.multVec(P.Base - A) + A,
+                                        rot.multiply(P.Rotation))
+                    drag_asm.dragPartToPlacement(drag_root, tgt, False, False)
+            else:
+                drag_asm.dragPartToPlacement(
+                    drag_root,
+                    App.Placement(tgt_pnt, drag_root.Placement.Rotation),
+                    False,  # enableUndo
+                    True,   # freeRotation: rotation left to the solver
+                    grab_point_local)
+            # report where the grab point actually ended up
+            return drag_root.Placement.multVec(grab_point_local)
+        except Exception as e:
+            print("XR assembly drag failed, falling back to direct move:", e)
     # the selected object's new placement
     draggable_obj_plac = plt_con * old_obj_plac
     if (curr_draggable_obj):
