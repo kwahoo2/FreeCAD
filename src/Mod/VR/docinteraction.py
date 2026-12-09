@@ -47,12 +47,19 @@ con_plac_at_sel = App.Placement()
 # the Fixed-joint bundle root actually passed to dragPartToPlacement(), and
 # the grab point in that root's local coordinates
 drag_asm = None
+drag_asm_plc = App.Placement()  # assembly -> world transform (non-identity for nested assemblies)
 drag_root = None
 grab_point_local = None
 # world (point, unit axis) of the root's drive joint, used when the root's
-# origin is locked onto the joint axis (door hinge, vise rod): the root is then
-# rotated about that axis so the grab point follows the controller
+# origin is locked onto the joint axis: the root is then rotated about that
+# axis so the grab point follows the controller
 drag_axis = None
+# the drive joint itself (used to tell whether the root can also slide along
+# the axis - joint types that allow translation: cylindrical/slider/screw/prismatic)
+drag_joint = None
+# world (point, unit axis) of the root's own non-Fixed joint - actuated first
+# (rotation about it) so the grabbed part itself can turn on its joint
+drag_self_axis = None
 # True -> rotate the root about drag_axis; False -> position-steer the grab point
 drag_rot = False
 
@@ -106,7 +113,7 @@ def _find_assembly_of(doc, obj):
 
 def _assembly_drag_root(doc, asm, part):
     """The part to hand to dragPartToPlacement(): within a Fixed-joint bundle the
-    member that also has a non-Fixed joint (e.g. the door, not its handle)."""
+    member that also has a non-Fixed joint."""
     best = part
     best_score = -1
     for m in _fixed_bundle_members(doc, asm, part):
@@ -146,9 +153,12 @@ def _joint_axis_from_geometry(root, joint):
                     idx = int(sub[4:]) - 1
                     curve = shape.Edges[idx].Curve
                     if hasattr(curve, 'Axis'):
-                        c = shape.Edges[idx].Curve.Center
-                        return (root.Placement.multVec(App.Vector(c.x, c.y, c.z)),
-                                root.Placement.Rotation.multVec(App.Vector(curve.Axis)))
+                        # edge curve geometry of a placed shape is already in
+                        # global (document) coordinates - do not apply the
+                        # placement again
+                        c = curve.Center
+                        return (App.Vector(c.x, c.y, c.z),
+                                App.Vector(curve.Axis.x, curve.Axis.y, curve.Axis.z).normalize())
                 elif sub.startswith('Face'):
                     idx = int(sub[4:]) - 1
                     surf = shape.Faces[idx].Surface
@@ -199,8 +209,8 @@ def _joint_axis(doc, part, j):
 def _drive_axis(doc, asm, root, max_depth=3):
     """World (point, unit axis) of a joint that fixes a rotation axis in the
     world: BFS from `root` over non-Fixed joints, first joint whose other side
-    is grounded wins (door hinge, vise screw thread). None if there is none
-    nearby (e.g. a free robot arm chain -> position steering is used)."""
+    is grounded wins. Returns (axis, joint), both None if there is none
+    nearby (position steering is used then)."""
     seen = {root.Name}
     queue = [(root, 0)]
     while queue:
@@ -225,17 +235,34 @@ def _drive_axis(doc, asm, root, max_depth=3):
                 # (e.g. base.Edge18, hinge.Edge2) - it lies on the world-fixed axis
                 ax = _joint_axis(doc, other, j)
                 if ax is not None:
-                    return ax
+                    return ax, j
             if other.Name not in seen:
                 seen.add(other.Name)
                 queue.append((other, depth + 1))
+    return None, None
+
+
+def _own_joint_axis(doc, asm, root):
+    """World (point, unit axis) of the root's own non-Fixed joint (the joint
+    that actuates the root itself), taken from the root-side reference
+    geometry. None if the root has no such joint."""
+    try:
+        joints = asm.getJointsOfPart(root)
+    except Exception:
+        return None
+    for j in joints:
+        if getattr(j, 'JointType', '') == 'Fixed':
+            continue
+        ax = _joint_axis_from_geometry(root, j)
+        if ax is not None:
+            return ax
     return None
 
 
 def _origin_on_axis(root, axis, eps=5.0):
     """True if the root's origin lies on the given world axis line (mm). Then
-    position steering cannot move the origin sideways (door hinge, vise rod
-    through the screw) and the root must be rotated about the axis instead."""
+    position steering cannot move the origin sideways and the root must be
+    rotated about the axis instead."""
     if axis is None:
         return False
     A, u = axis
@@ -364,11 +391,14 @@ def select_object(con_plac, view, point_coords=None):
             sect_pt.z)
         global curr_sel, curr_obj, sel_pnt, curr_draggable_obj
         global con_plac_at_sel, obj_plac_at_sel, draggable_obj_plac_at_sel
-        global drag_asm, drag_root, grab_point_local, drag_axis, drag_rot
+        global drag_asm, drag_asm_plc, drag_root, grab_point_local, drag_axis, drag_joint, drag_self_axis, drag_rot
         drag_asm = None
+        drag_asm_plc = App.Placement()
         drag_root = None
         grab_point_local = None
         drag_axis = None
+        drag_joint = None
+        drag_self_axis = None
         drag_rot = False
         curr_sel = info
         curr_obj = doc.getObject(info['Object'])
@@ -424,33 +454,40 @@ def select_object(con_plac, view, point_coords=None):
             curr_draggable_obj = curr_obj
             draggable_obj_plac_at_sel = curr_obj.Placement
         # if the draggable object is a part of an Assembly, drag it through the
-        # assembly solver: use the Fixed-joint bundle root (e.g. the door, not
-        # its handle) and the grab point in that root's local coordinates
+        # assembly solver: use the Fixed-joint bundle root and the grab point
+        # in that root's local coordinates
         if curr_draggable_obj is not None:
             asm = _find_assembly_of(doc, curr_draggable_obj)
             if asm is not None and hasattr(asm, 'dragPartToPlacement'):
                 drag_asm = asm
+                # part placements and solver targets are assembly-local; the
+                # picked point is in world (document) coordinates
+                drag_asm_plc = getattr(asm, 'Placement', App.Placement())
+                sect_local = drag_asm_plc.inverse().multVec(sect_pt)
                 drag_root = _assembly_drag_root(doc, asm, curr_draggable_obj)
-                grab_point_local = drag_root.Placement.inverse().multVec(sect_pt)
-                drag_axis = _drive_axis(doc, asm, drag_root)
-                # if the root's origin is locked onto a world-fixed joint axis
-                # (door hinge, vise rod), position steering cannot move it -
-                # rotate the root about that axis instead; but a grounded root
-                # (e.g. a robot arm-tip locked in place) is dragged by position
+                grab_point_local = drag_root.Placement.inverse().multVec(sect_local)
+                drag_axis, drag_joint = _drive_axis(doc, asm, drag_root)
+                drag_self_axis = _own_joint_axis(doc, asm, drag_root)
+                # if the root's origin is locked onto a world-fixed joint axis,
+                # position steering cannot move it - rotate the root about
+                # that axis instead; a grounded root is dragged by position
                 drag_rot = _origin_on_axis(drag_root, drag_axis) \
                     and not _is_grounded(doc, drag_root)
 
 
 def clear_selection():
     Gui.Selection.clearSelection()
-    global curr_sel, curr_obj, curr_draggable_obj, drag_asm, drag_root, grab_point_local, drag_axis, drag_rot
+    global curr_sel, curr_obj, curr_draggable_obj, drag_asm, drag_asm_plc, drag_root, grab_point_local, drag_axis, drag_joint, drag_self_axis, drag_rot
     curr_obj = None
     curr_sel = None
     curr_draggable_obj = None
     drag_asm = None
+    drag_asm_plc = App.Placement()
     drag_root = None
     grab_point_local = None
     drag_axis = None
+    drag_joint = None
+    drag_self_axis = None
     drag_rot = False
 
 
@@ -490,11 +527,38 @@ def drag_object(con_plac):
     if drag_asm is not None and drag_root is not None \
             and hasattr(drag_asm, 'dragPartToPlacement'):
         try:
-            tgt_pnt = plt_con * sel_pnt  # grab point carried by the controller (doc coords)
+            # grab point carried by the controller, in assembly-local coords
+            tgt_pnt = drag_asm_plc.inverse().multVec(plt_con * sel_pnt)
+            # actuate the root's own joint first: rotate the root about its own
+            # joint axis by the angle the grab point sweeps around that axis, so
+            # the grabbed part itself can turn on its joint (the position-steer
+            # step below then moves the rest of the chain and keeps this
+            # rotation). Skipped in drag_rot mode, where the drive-axis rotation
+            # already covers the root's joint.
+            if drag_self_axis is not None and not drag_rot:
+                A1, u1 = drag_self_axis
+                P = drag_root.Placement
+                g_world = P.multVec(grab_point_local)
+                w0 = g_world - A1
+                w0 = w0 - u1 * w0.dot(u1)
+                w1 = tgt_pnt - A1
+                w1 = w1 - u1 * w1.dot(u1)
+                m0 = w0.Length
+                m1 = w1.Length
+                if m0 > 1e-6 and m1 > 1e-6:
+                    cos_t = max(-1.0, min(1.0, (w0 * w1) / (m0 * m1)))
+                    sin_t = u1.dot(w0.cross(w1)) / (m0 * m1)
+                    theta = math.atan2(sin_t, cos_t)
+                    rot1 = App.Rotation(u1, math.degrees(theta))
+                    drag_asm.dragPartToPlacement(
+                        drag_root,
+                        App.Placement(rot1.multVec(P.Base - A1) + A1,
+                                      rot1.multiply(P.Rotation)),
+                        False, False)
             if drag_rot and drag_axis is not None:
                 # the root's origin is locked onto the joint axis, so position
-                # steering cannot move it (door hinge, vise rod): rotate the root
-                # about the drive joint axis by the angle the grab point sweeps
+                # steering cannot move it: rotate the root about the drive joint
+                # axis by the angle the grab point sweeps
                 A, u = drag_axis
                 P = drag_root.Placement
                 g_world = P.multVec(grab_point_local)
@@ -504,14 +568,26 @@ def drag_object(con_plac):
                 v1 = v1 - u * v1.dot(u)
                 n0 = v0.Length
                 n1 = v1.Length
+                rot = App.Rotation()
                 if n0 > 1e-6 and n1 > 1e-6:
                     cos_t = max(-1.0, min(1.0, (v0 * v1) / (n0 * n1)))
                     sin_t = u.dot(v0.cross(v1)) / (n0 * n1)
                     theta = math.atan2(sin_t, cos_t)
                     rot = App.Rotation(u, math.degrees(theta))
-                    tgt = App.Placement(rot.multVec(P.Base - A) + A,
-                                        rot.multiply(P.Rotation))
-                    drag_asm.dragPartToPlacement(drag_root, tgt, False, False)
+                tgt_base = rot.multVec(P.Base - A) + A
+                # if the drive joint also lets the root slide along the axis
+                # (cylindrical/slider/screw/prismatic), carry the along-axis
+                # part of the controller motion into the target too
+                jt = getattr(drag_joint, 'JointType', '') \
+                    if drag_joint is not None else ''
+                if jt in ('Cylindrical', 'Slider', 'Screw', 'Prismatic'):
+                    # clamp the per-step axial move: the solver rejects targets
+                    # that are too far along a coupled (screw) axis, which
+                    # would freeze the drag entirely
+                    d_ax = max(-15.0, min(15.0, (tgt_pnt - g_world).dot(u)))
+                    tgt_base = tgt_base + u * d_ax
+                tgt = App.Placement(tgt_base, rot.multiply(P.Rotation))
+                drag_asm.dragPartToPlacement(drag_root, tgt, False, False)
             else:
                 drag_asm.dragPartToPlacement(
                     drag_root,
@@ -519,8 +595,8 @@ def drag_object(con_plac):
                     False,  # enableUndo
                     True,   # freeRotation: rotation left to the solver
                     grab_point_local)
-            # report where the grab point actually ended up
-            return drag_root.Placement.multVec(grab_point_local)
+            # report where the grab point actually ended up (world coords)
+            return drag_asm_plc.multVec(drag_root.Placement.multVec(grab_point_local))
         except Exception as e:
             print("XR assembly drag failed, falling back to direct move:", e)
     # the selected object's new placement
