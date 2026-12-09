@@ -360,12 +360,12 @@ def _interact_select_mode(trig, just_pressed, just_released):
         return
     pose = controller_scene_pose(SECONDARY_HAND)
     con_plac_doc = scene_to_doc_placement(*pose)
-    # while the trigger is held the ray stays visible and follows the controller
-    # so the user can move it onto the edit-menu buttons (the menu itself hides
-    # on release, like the workbench)
-    if trig >= 0.5:
-        _ray.show()
-        _ray.update(origin, direction)   # branches below may override the end point
+    # the ray stays visible for the whole mode and follows the controller
+    # (red while the trigger is up), like the workbench's interact_select_mode
+    # which calls con.show_ray() unconditionally - it helps aiming at objects
+    # and at the edit-menu buttons
+    _ray.show()
+    _ray.update(origin, direction)   # branches below may override the end point
     menu_picked, tail, tex, menu_point = (None, None, None, None)
     if _edit_menu is not None:
         menu_picked, tail, tex, menu_point = _pick_menu(
@@ -411,7 +411,8 @@ def _interact_select_mode(trig, just_pressed, just_released):
                 if edit_mode is not docInter.EditMode.NONE:
                     _geo_prev.set_feature_label(edit_mode.name, length, SbVec3f(p_scene.x, p_scene.y, p_scene.z))
     if just_released:
-        _ray.hide()
+        # the ray itself stays visible (red on the next idle frame), only the
+        # feature label is hidden - like the workbench
         _geo_prev.clean_feature_preview()  # hide the label
         if menu_picked:
             widget = _edit_menu.find_picked_widget(tail, tex)
@@ -454,7 +455,12 @@ def _interact_drag_mode(trig, just_pressed, just_released):
         if s_pnt is not None:
             _ray.update(origin, direction, doc_to_scene_pnt(s_pnt))
     else:
-        _ray.hide()
+        # trigger up: keep the ray visible (red) so the user can aim at the
+        # next object, like the workbench's RELEASED branch (make_ray_red +
+        # show_ray)
+        _ray.make_red()
+        _ray.show()
+        _ray.update(origin, direction)
         world_pick(origin, direction, max_dist=1.0)
 
 
