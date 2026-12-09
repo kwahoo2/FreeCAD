@@ -327,7 +327,7 @@ def _pick_menu(menu_sep, origin, direction):
 
 
 def process_edit_selection(widget):
-    """Handles picks in the edit menu (called from the tick, like the workbench)."""
+    """Handles picks in the edit menu (called from the tick)."""
     if widget is None or _edit_menu is None:
         return
     name = widget.name
@@ -361,9 +361,8 @@ def _interact_select_mode(trig, just_pressed, just_released):
     pose = controller_scene_pose(SECONDARY_HAND)
     con_plac_doc = scene_to_doc_placement(*pose)
     # the ray stays visible for the whole mode and follows the controller
-    # (red while the trigger is up), like the workbench's interact_select_mode
-    # which calls con.show_ray() unconditionally - it helps aiming at objects
-    # and at the edit-menu buttons
+    # (red while the trigger is up) - it helps aiming at objects and at the
+    # edit-menu buttons
     _ray.show()
     _ray.update(origin, direction)   # branches below may override the end point
     menu_picked, tail, tex, menu_point = (None, None, None, None)
@@ -412,7 +411,7 @@ def _interact_select_mode(trig, just_pressed, just_released):
                     _geo_prev.set_feature_label(edit_mode.name, length, SbVec3f(p_scene.x, p_scene.y, p_scene.z))
     if just_released:
         # the ray itself stays visible (red on the next idle frame), only the
-        # feature label is hidden - like the workbench
+        # feature label is hidden
         _geo_prev.clean_feature_preview()  # hide the label
         if menu_picked:
             widget = _edit_menu.find_picked_widget(tail, tex)
@@ -456,8 +455,7 @@ def _interact_drag_mode(trig, just_pressed, just_released):
             _ray.update(origin, direction, doc_to_scene_pnt(s_pnt))
     else:
         # trigger up: keep the ray visible (red) so the user can aim at the
-        # next object, like the workbench's RELEASED branch (make_ray_red +
-        # show_ray)
+        # next object
         _ray.make_red()
         _ray.show()
         _ray.update(origin, direction)
