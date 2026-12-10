@@ -403,6 +403,16 @@ void CoinXRWidget::renderXrFrame()
             this->setWindowTitle(QString::fromStdString("FreeCAD OpenXR - Framerate: ") + QString::number(frt) + QString::fromStdString(" FPS"));
         }
         endXrFrame();
+        // frame pacing: wake at the display cadence reported by the runtime
+        // (predictedDisplayPeriod) minus a small safety margin, instead of
+        // spinning the 0 ms timer as fast as possible and missing vsyncs
+        const qint64 periodNs = frameState.predictedDisplayPeriod.get();
+        const qint64 marginNs = 2000000; // 2 ms
+        if (periodNs > marginNs) {
+            xrTimer->setInterval(static_cast<int>((periodNs - marginNs) / 1000000));
+        } else {
+            xrTimer->setInterval(0);
+        }
         if (mirrorEnabled) {
             update(); //schedule preview repaint (paintGL draws mirrorTexture)
         }
