@@ -42,8 +42,8 @@ class VRPreferencesPage:
         form.addRow(QLabel("Rotational movement speed"), slider("rotSpeedSlider"))
 
         mov_box = QHBoxLayout()
-        self.form.movArchRadioButton = QRadioButton("Arch (teleport)")
-        self.form.movFreeRadioButton = QRadioButton("Free (locomotion)")
+        self.form.movArchRadioButton = QRadioButton("A&rch")
+        self.form.movFreeRadioButton = QRadioButton("F&ree")
         self.form.movGroup = QButtonGroup(self.form)
         self.form.movGroup.addButton(self.form.movArchRadioButton)
         self.form.movGroup.addButton(self.form.movFreeRadioButton)
