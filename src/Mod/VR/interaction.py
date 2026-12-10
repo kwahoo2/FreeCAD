@@ -558,7 +558,9 @@ def _start():
     # lights render almost black (same approach as the freecad-xr-workbench)
     global _environ
     _environ = SoEnvironment()
-    _environ.ambientIntensity.setValue(0.4)
+    amb = App.ParamGet("User parameter:BaseApp/Preferences/Mod/VR") \
+        .GetInt("AmbientLightIntesity", 40) / 100.0
+    _environ.ambientIntensity.setValue(amb)
     root.addChild(_environ)
 
     # preview geometry goes under wSep (pickRoot) so Gui.VR.rayPick() can hit

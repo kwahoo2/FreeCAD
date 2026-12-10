@@ -38,6 +38,16 @@
 #include "VRQtOverlay.h"
 
 #include "Base/Exception.h"
+#include "Base/Parameter.h"
+#include "App/Application.h"
+
+// VR preferences (User parameter:BaseApp/Preferences/Mod/VR), edited on the
+// "VR" tab of Edit -> Preferences
+static ParameterGrp::handle vrPrefs()
+{
+    return App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/Mod/VR");
+}
 #include <Base/Console.h>
 #include <Base/Interpreter.h>
 #include <QGuiApplication>
@@ -253,6 +263,7 @@ void CoinXRWidget::createXrFramebuffers()
     const GLsizei w = static_cast<GLsizei>(m_nRenderWidth);
     const GLsizei h = static_cast<GLsizei>(m_nRenderHeight);
 
+    msaaSamples = vrPrefs()->GetInt("MSAA", 8);
     GLint maxSamples = 0;
     glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
     if (maxSamples > 0 && msaaSamples > maxSamples) {
@@ -371,12 +382,14 @@ void CoinXRWidget::renderXrFrame()
                         GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
             // copy the resolved image into the mirror texture for the preview widget
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo.id);
-            glBindTexture(GL_TEXTURE_2D, mirrorTexture);
-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0,
-                                static_cast<GLsizei>(m_nRenderWidth), static_cast<GLsizei>(m_nRenderHeight));
-            glBindTexture(GL_TEXTURE_2D, 0);
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            if (mirrorEnabled) {
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo.id);
+                glBindTexture(GL_TEXTURE_2D, mirrorTexture);
+                glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0,
+                                    static_cast<GLsizei>(m_nRenderWidth), static_cast<GLsizei>(m_nRenderHeight));
+                glBindTexture(GL_TEXTURE_2D, 0);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            }
             Q_ASSERT(!glGetError());
             swapchain.releaseSwapchainImage(xr::SwapchainImageReleaseInfo{});
 
@@ -390,7 +403,9 @@ void CoinXRWidget::renderXrFrame()
             this->setWindowTitle(QString::fromStdString("FreeCAD OpenXR - Framerate: ") + QString::number(frt) + QString::fromStdString(" FPS"));
         }
         endXrFrame();
-        update(); //schedule preview repaint (paintGL draws mirrorTexture)
+        if (mirrorEnabled) {
+            update(); //schedule preview repaint (paintGL draws mirrorTexture)
+        }
     }
     doneXrCurrent();
 }
@@ -1016,6 +1031,11 @@ void CoinXRWidget::prepareScene()
     light2->direction.setValue(-1,-1,-1);
     light2->intensity.setValue(0.6f);
     light2->color.setValue(0.8f,0.8f,1.0f);
+    // light intensities from the VR preferences tab
+    const float dirI = vrPrefs()->GetInt("DirectionalLightIntesity", 80) / 100.0f;
+    light->intensity.setValue(dirI);
+    light2->intensity.setValue(0.6f * dirI);
+    mirrorEnabled = vrPrefs()->GetBool("MirrorEnable", true);
 
     for (uint32_t id = 0; id < hands; id++) { //drawing controllers gizmos
         conTrans[id] = new SoTranslation();

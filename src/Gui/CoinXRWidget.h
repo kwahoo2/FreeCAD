@@ -205,6 +205,7 @@ private:
     GLuint rboDepthStencilMsaa{ 0 };
     GLuint mirrorTexture{ 0 };  // single-sample copy of the XR image for the preview widget
     int msaaSamples = 8;
+    bool mirrorEnabled = true;
     xr::Instance instance;
     xr::SystemId systemId;
     xr::Session session;

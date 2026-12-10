@@ -9,6 +9,7 @@ set(VR_Scripts
     menus.py
     controllers.py
     interaction.py
+    preferences.py
     docinteraction.py
     preview.py
     qtwidgets.py

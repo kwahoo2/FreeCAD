@@ -74,3 +74,11 @@ def _start_internal_logic():
 
 
 _start_internal_logic()
+
+
+def _register_preferences():
+    import preferences
+    Gui.addPreferencePage(preferences.VRPreferencesPage, "VR")
+
+
+_register_preferences()
