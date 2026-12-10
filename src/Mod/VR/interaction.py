@@ -37,7 +37,7 @@ except ImportError:  # Qt5 fallback
 
 from pivy.coin import (SoSeparator, SoSwitch, SO_SWITCH_ALL, SO_SWITCH_NONE,
                        SoVertexProperty, SoLineSet, SoBaseColor, SoSphere,
-                       SoTranslation, SbVec3f, SbRotation)
+                       SoTranslation, SbVec3f, SbRotation, SoEnvironment)
 
 import locomotion
 import docinteraction as docInter
@@ -211,6 +211,7 @@ _tick_timer = None
 _watcher = None
 _started = False
 _gui_root = None
+_environ = None
 _pick_root = None
 _prev_trig = 0.0       # previous analog trigger value of the secondary hand
 
@@ -552,6 +553,13 @@ def _start():
 
     _ray = pickingRay()
     root.addChild(_ray.get_scenegraph())
+
+    # ambient light: without it sides facing away from the directional
+    # lights render almost black (same approach as the freecad-xr-workbench)
+    global _environ
+    _environ = SoEnvironment()
+    _environ.ambientIntensity.setValue(0.4)
+    root.addChild(_environ)
 
     # preview geometry goes under wSep (pickRoot) so Gui.VR.rayPick() can hit
     # the polyline snap points and the working plane; still stage space
