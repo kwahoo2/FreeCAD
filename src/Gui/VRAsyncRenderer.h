@@ -31,6 +31,13 @@ public:
     void setTarget(unsigned colorTex, int w, int h);
     void setEyeViewProj(int eye, const float m[16]);
     void setWorldMatrix(const float m[16]);   // per-frame world transform (locomotion)
+    // selection ray for a hand, in stage space (drawn with identity world);
+    // length <= 0 hides the ray
+    void setRay(int hand, const float origin[3], const float dir[3], float length);
+    // controller model (Inventor .iv) extracted once, drawn per hand at ctrlPose;
+    // pose is a stage-space matrix, column-major
+    bool loadControllerModel(const char* path);
+    void setControllerPose(int hand, const float m[16]);
 
     // producer side (main thread): extract the scene and publish the batch
     void extractAndPublish();
@@ -48,7 +55,9 @@ protected:
     void run() override;
 
 private:
+    struct Batch;
     uint32_t objectIdForPath(const SoPath* path);
+    void extractBatch(SoNode* root, Batch& batch);
 
     struct Batch {
         std::vector<float> verts;     // pos3 + normal3 + color3 per triangle vertex (scene space)
@@ -66,6 +75,16 @@ private:
     int width = 0, height = 0;
     float eyeViewProj[2][16] = {};
     float worldM[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    float rayOrigin[2][3] = {};
+    float rayDir[2][3] = {};
+    float rayLen[2] = {0.f, 0.f};
+    float ctrlPose[2][16] = {
+        {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
+        {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}
+    };
+    SoNode* ctrlScene = nullptr;
+    Batch ctrlBatch;
+    bool hasCtrlBatch = false;
 
     std::mutex batchMutex;
     Batch pending;

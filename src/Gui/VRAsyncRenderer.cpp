@@ -8,6 +8,7 @@
 #include <algorithm>
 
 #include <Inventor/SoDB.h>
+#include <Inventor/SoInput.h>
 #include <Inventor/nodes/SoNode.h>
 #include <Inventor/nodes/SoShape.h>
 #include <Inventor/nodes/SoLineSet.h>
@@ -112,6 +113,17 @@ void VRAsyncRenderer::setWorldMatrix(const float m[16])
     memcpy(worldM, m, sizeof(float) * 16);
 }
 
+void VRAsyncRenderer::setRay(int hand, const float origin[3], const float dir[3], float length)
+{
+    if (hand < 0 || hand > 1) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(batchMutex);
+    memcpy(rayOrigin[hand], origin, sizeof(float) * 3);
+    memcpy(rayDir[hand], dir, sizeof(float) * 3);
+    rayLen[hand] = length;
+}
+
 long VRAsyncRenderer::currentTriangleCount()
 {
     std::lock_guard<std::mutex> lock(batchMutex);
@@ -142,12 +154,8 @@ uint32_t VRAsyncRenderer::objectIdForPath(const SoPath* path)
     return id;
 }
 
-void VRAsyncRenderer::extractAndPublish()
+void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
 {
-    if (!scene) {
-        return;
-    }
-    Batch batch;
     struct CbCtx {
         VRAsyncRenderer* self;
         Batch* batch;
@@ -161,16 +169,25 @@ void VRAsyncRenderer::extractAndPublish()
             Batch& batch = *c->batch;
             const SbMatrix mm = a->getModelMatrix();
             const SoPrimitiveVertex* vs[3] = {v0, v1, v2};
+            // scene-space position: the world transform node is a sibling of the
+            // extracted scene root, so the model matrix here never contains it;
+            // locomotion is applied per frame via the uWorld uniform instead
+            SbVec3f p[3];
             for (int i = 0; i < 3; i++) {
-                SbVec3f p, n;
-                // scene-space position: the world transform node is a sibling of the
-                // extracted scene root, so the model matrix here never contains it;
-                // locomotion is applied per frame via the uWorld uniform instead
-                mm.multVecMatrix(vs[i]->getPoint(), p);
+                mm.multVecMatrix(vs[i]->getPoint(), p[i]);
+            }
+            // fallback for sources without normals (e.g. the controller .iv):
+            // use the face normal, so the shader does not get a zero vector
+            SbVec3f faceN = (p[1] - p[0]).cross(p[2] - p[0]);
+            for (int i = 0; i < 3; i++) {
+                SbVec3f n;
                 mm.multDirMatrix(vs[i]->getNormal(), n);
+                if (n.length() < 1e-3f) {
+                    n = faceN;
+                }
                 n.normalize();
                 batch.verts.insert(batch.verts.end(),
-                                   {p[0], p[1], p[2], n[0], n[1], n[2],
+                                   {p[i][0], p[i][1], p[i][2], n[0], n[1], n[2],
                                     0.7f, 0.7f, 0.75f});
                 batch.ids.push_back(self->objectIdForPath(a->getCurPath()));
             }
@@ -199,7 +216,16 @@ void VRAsyncRenderer::extractAndPublish()
     };
     action.addLineSegmentCallback(SoIndexedLineSet::getClassTypeId(), lineCb, &cbCtx);
     action.addLineSegmentCallback(SoLineSet::getClassTypeId(), lineCb, &cbCtx);
-    action.apply(scene);
+    action.apply(root);
+}
+
+void VRAsyncRenderer::extractAndPublish()
+{
+    if (!scene) {
+        return;
+    }
+    Batch batch;
+    extractBatch(scene, batch);
     qWarning("VRAsyncRenderer: extracted %zu triangles, %zu line vertices, %zu objects",
              batch.vertexCount / 3, batch.lineVertexCount, idRegistry.size());
 
@@ -209,6 +235,39 @@ void VRAsyncRenderer::extractAndPublish()
         hasPending = true;
     }
     go.release();
+}
+
+bool VRAsyncRenderer::loadControllerModel(const char* path)
+{
+    SoInput input;
+    if (!input.openFile(path)) {
+        qWarning("VRAsyncRenderer: cannot open controller model %s", path);
+        return false;
+    }
+    SoNode* node = SoDB::readAll(&input);
+    input.closeFile();
+    if (!node) {
+        qWarning("VRAsyncRenderer: cannot parse controller model %s", path);
+        return false;
+    }
+    ctrlScene = node;
+    Batch batch;
+    extractBatch(node, batch);
+    qWarning("VRAsyncRenderer: controller model %s: %zu triangles, %zu line vertices",
+             path, batch.vertexCount / 3, batch.lineVertexCount);
+    std::lock_guard<std::mutex> lock(batchMutex);
+    ctrlBatch = std::move(batch);
+    hasCtrlBatch = true;
+    return true;
+}
+
+void VRAsyncRenderer::setControllerPose(int hand, const float m[16])
+{
+    if (hand < 0 || hand > 1) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(batchMutex);
+    memcpy(ctrlPose[hand], m, sizeof(float) * 16);
 }
 
 bool VRAsyncRenderer::waitDone()
@@ -258,12 +317,24 @@ void VRAsyncRenderer::run()
 
     GLuint vboAttrs = 0, vboIds = 0, vao = 0, fbo = 0, rboDepthLocal = 0;
     GLuint vboLineAttrs = 0, vboLineIds = 0, vaoLines = 0;
+    GLuint vboRayAttrs = 0, vboRayIds = 0, vaoRay = 0;
+    GLuint vboCtrlAttrs = 0, vboCtrlIds = 0, vaoCtrl = 0;
+    GLuint vboCtrlLineAttrs = 0, vboCtrlLineIds = 0, vaoCtrlLines = 0;
     gl.glGenVertexArrays(1, &vao);
     gl.glGenBuffers(1, &vboAttrs);
     gl.glGenBuffers(1, &vboIds);
     gl.glGenVertexArrays(1, &vaoLines);
     gl.glGenBuffers(1, &vboLineAttrs);
     gl.glGenBuffers(1, &vboLineIds);
+    gl.glGenVertexArrays(1, &vaoRay);
+    gl.glGenBuffers(1, &vboRayAttrs);
+    gl.glGenBuffers(1, &vboRayIds);
+    gl.glGenVertexArrays(1, &vaoCtrl);
+    gl.glGenBuffers(1, &vboCtrlAttrs);
+    gl.glGenBuffers(1, &vboCtrlIds);
+    gl.glGenVertexArrays(1, &vaoCtrlLines);
+    gl.glGenBuffers(1, &vboCtrlLineAttrs);
+    gl.glGenBuffers(1, &vboCtrlLineIds);
     // Color target is a texture created on the XR (main) context: textures are shared
     // between contexts of a share group, renderbuffer-attached FBOs are not portable.
     // Depth stays worker-local.
@@ -319,11 +390,54 @@ void VRAsyncRenderer::run()
     gl.glEnableVertexAttribArray(3);
     gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
     gl.glBindVertexArray(0);
+    // selection ray: 2 vertices updated per frame (dynamic), same layout
+    gl.glBindVertexArray(vaoRay);
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vboRayAttrs);
+    gl.glBufferData(GL_ARRAY_BUFFER, 2 * 9 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    gl.glEnableVertexAttribArray(0);
+    gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
+    gl.glEnableVertexAttribArray(1);
+    gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
+    gl.glEnableVertexAttribArray(2);
+    gl.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vboRayIds);
+    gl.glBufferData(GL_ARRAY_BUFFER, 2 * sizeof(uint32_t), nullptr, GL_DYNAMIC_DRAW);
+    gl.glEnableVertexAttribArray(3);
+    gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
+    gl.glBindVertexArray(0);
+    // controller model: same layout as the scene batches
+    gl.glBindVertexArray(vaoCtrl);
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vboCtrlAttrs);
+    gl.glEnableVertexAttribArray(0);
+    gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
+    gl.glEnableVertexAttribArray(1);
+    gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
+    gl.glEnableVertexAttribArray(2);
+    gl.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vboCtrlIds);
+    gl.glEnableVertexAttribArray(3);
+    gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
+    gl.glBindVertexArray(0);
+    gl.glBindVertexArray(vaoCtrlLines);
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vboCtrlLineAttrs);
+    gl.glEnableVertexAttribArray(0);
+    gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
+    gl.glEnableVertexAttribArray(1);
+    gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
+    gl.glEnableVertexAttribArray(2);
+    gl.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vboCtrlLineIds);
+    gl.glEnableVertexAttribArray(3);
+    gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
+    gl.glBindVertexArray(0);
 
     ready.release();
 
     Batch local;
     bool uploaded = false;
+    Batch ctrlLocal;
+    bool ctrlUploaded = false;
+    bool ctrlGpuUploaded = false;
     long frameNo = 0;
     for (;;) {
         go.acquire();
@@ -341,6 +455,10 @@ void VRAsyncRenderer::run()
                 currentLineVerts = static_cast<long>(current.lineVertexCount);
                 local = current;
                 uploaded = false;
+            }
+            if (hasCtrlBatch && !ctrlUploaded) {
+                ctrlLocal = ctrlBatch;
+                ctrlUploaded = true;
             }
         }
         gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -366,6 +484,29 @@ void VRAsyncRenderer::run()
                                 local.lineIds.data(), GL_STATIC_DRAW);
             }
             uploaded = true;
+        }
+        if (ctrlUploaded && !ctrlGpuUploaded) {
+            if (ctrlLocal.vertexCount > 0) {
+                gl.glBindBuffer(GL_ARRAY_BUFFER, vboCtrlAttrs);
+                gl.glBufferData(GL_ARRAY_BUFFER,
+                                static_cast<GLsizeiptr>(ctrlLocal.verts.size() * sizeof(float)),
+                                ctrlLocal.verts.data(), GL_STATIC_DRAW);
+                gl.glBindBuffer(GL_ARRAY_BUFFER, vboCtrlIds);
+                gl.glBufferData(GL_ARRAY_BUFFER,
+                                static_cast<GLsizeiptr>(ctrlLocal.ids.size() * sizeof(uint32_t)),
+                                ctrlLocal.ids.data(), GL_STATIC_DRAW);
+            }
+            if (ctrlLocal.lineVertexCount > 0) {
+                gl.glBindBuffer(GL_ARRAY_BUFFER, vboCtrlLineAttrs);
+                gl.glBufferData(GL_ARRAY_BUFFER,
+                                static_cast<GLsizeiptr>(ctrlLocal.lineVerts.size() * sizeof(float)),
+                                ctrlLocal.lineVerts.data(), GL_STATIC_DRAW);
+                gl.glBindBuffer(GL_ARRAY_BUFFER, vboCtrlLineIds);
+                gl.glBufferData(GL_ARRAY_BUFFER,
+                                static_cast<GLsizeiptr>(ctrlLocal.lineIds.size() * sizeof(uint32_t)),
+                                ctrlLocal.lineIds.data(), GL_STATIC_DRAW);
+            }
+            ctrlGpuUploaded = true;
         }
         gl.glEnable(GL_DEPTH_TEST);
         gl.glEnable(GL_CULL_FACE);
@@ -408,6 +549,62 @@ void VRAsyncRenderer::run()
                 gl.glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(local.lineVertexCount));
                 gl.glBindVertexArray(0);
             }
+            // selection rays live in stage space, so draw them with identity world
+            {
+                float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+                gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, ident);
+                for (int h = 0; h < 2; h++) {
+                    float o[3], d[3], len;
+                    {
+                        std::lock_guard<std::mutex> lock(batchMutex);
+                        memcpy(o, rayOrigin[h], sizeof(o));
+                        memcpy(d, rayDir[h], sizeof(d));
+                        len = rayLen[h];
+                    }
+                    if (len <= 0.f) {
+                        continue;
+                    }
+                    // hand 0 cyan, hand 1 yellow; zero normal -> unlit in the shader
+                    const float col[2][3] = {{0.2f, 0.7f, 1.0f}, {1.0f, 0.85f, 0.2f}};
+                    float rv[2 * 9] = {
+                        o[0], o[1], o[2], 0, 0, 0, col[h][0], col[h][1], col[h][2],
+                        o[0] + d[0] * len, o[1] + d[1] * len, o[2] + d[2] * len,
+                        0, 0, 0, col[h][0], col[h][1], col[h][2]
+                    };
+                    const uint32_t rid[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+                    gl.glBindBuffer(GL_ARRAY_BUFFER, vboRayAttrs);
+                    gl.glBufferData(GL_ARRAY_BUFFER, sizeof(rv), rv, GL_DYNAMIC_DRAW);
+                    gl.glBindBuffer(GL_ARRAY_BUFFER, vboRayIds);
+                    gl.glBufferData(GL_ARRAY_BUFFER, sizeof(rid), rid, GL_DYNAMIC_DRAW);
+                    gl.glBindVertexArray(vaoRay);
+                    gl.glDrawArrays(GL_LINES, 0, 2);
+                    gl.glBindVertexArray(0);
+                }
+                gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
+            }
+            // controller model per hand, posed in stage space via uWorld
+            if (ctrlGpuUploaded) {
+                for (int h = 0; h < 2; h++) {
+                    float pm[16];
+                    {
+                        std::lock_guard<std::mutex> lock(batchMutex);
+                        memcpy(pm, ctrlPose[h], sizeof(pm));
+                    }
+                    gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, pm);
+                    gl.glEnable(GL_POLYGON_OFFSET_FILL);
+                    gl.glPolygonOffset(1.0f, 1.0f);
+                    gl.glBindVertexArray(vaoCtrl);
+                    gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(ctrlLocal.vertexCount));
+                    gl.glBindVertexArray(0);
+                    gl.glDisable(GL_POLYGON_OFFSET_FILL);
+                    if (ctrlLocal.lineVertexCount > 0) {
+                        gl.glBindVertexArray(vaoCtrlLines);
+                        gl.glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(ctrlLocal.lineVertexCount));
+                        gl.glBindVertexArray(0);
+                    }
+                }
+                gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
+            }
             if (asyncDebug && eye == 0) {
                 // debug: draw the same VBO with identity view-proj
                 float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
@@ -442,6 +639,15 @@ void VRAsyncRenderer::run()
     gl.glDeleteBuffers(1, &vboLineAttrs);
     gl.glDeleteBuffers(1, &vboLineIds);
     gl.glDeleteVertexArrays(1, &vaoLines);
+    gl.glDeleteBuffers(1, &vboRayAttrs);
+    gl.glDeleteBuffers(1, &vboRayIds);
+    gl.glDeleteVertexArrays(1, &vaoRay);
+    gl.glDeleteBuffers(1, &vboCtrlAttrs);
+    gl.glDeleteBuffers(1, &vboCtrlIds);
+    gl.glDeleteVertexArrays(1, &vaoCtrl);
+    gl.glDeleteBuffers(1, &vboCtrlLineAttrs);
+    gl.glDeleteBuffers(1, &vboCtrlLineIds);
+    gl.glDeleteVertexArrays(1, &vaoCtrlLines);
     gl.glDeleteProgram(prog);
     ctx.doneCurrent();
 }

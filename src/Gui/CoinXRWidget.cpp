@@ -332,6 +332,12 @@ void CoinXRWidget::createXrFramebuffers()
         asyncRenderer->setScene(scene, vpReg);
         asyncRenderer->setTarget(asyncTex,
                                  static_cast<int>(m_nRenderWidth), static_cast<int>(m_nRenderHeight));
+        // controller model (Inventor .iv), extracted once and drawn per hand pose
+        {
+            const std::string home = App::Application::getHomePath();
+            asyncRenderer->loadControllerModel(
+                (home + "/Mod/VR/Resources/controllers/right_con.iv").c_str());
+        }
         asyncRenderer->start();
     }
 
@@ -433,6 +439,35 @@ void CoinXRWidget::renderXrFrame()
                         }
                     }
                     asyncRenderer->setWorldMatrix(m);
+                }
+                // selection ray from the right controller only, in stage space (the
+                // worker draws it with identity world); direction = controller -Z
+                {
+                    const SbVec3f p = conTrans[1]->translation.getValue();
+                    const SbRotation r = conRotat[1]->rotation.getValue();
+                    SbVec3f d;
+                    r.multVec(SbVec3f(0.0f, 0.0f, -1.0f), d);
+                    const float o[3] = {p[0], p[1], p[2]};
+                    const float dv[3] = {d[0], d[1], d[2]};
+                    asyncRenderer->setRay(1, o, dv, 10.0f);
+                }
+                // controller poses in stage space, column-major (transpose of the
+                // Coin row-vector matrix built from rotation + translation)
+                for (int i = 0; i < 2; i++) {
+                    const SbVec3f p = conTrans[i]->translation.getValue();
+                    const SbRotation r = conRotat[i]->rotation.getValue();
+                    SbMatrix cm;
+                    cm.setRotate(r);
+                    cm[3][0] = p[0];
+                    cm[3][1] = p[1];
+                    cm[3][2] = p[2];
+                    float m[16];
+                    for (int c = 0; c < 4; c++) {
+                        for (int rr = 0; rr < 4; rr++) {
+                            m[c * 4 + rr] = cm[c][rr];
+                        }
+                    }
+                    asyncRenderer->setControllerPose(i, m);
                 }
                 if (asyncFrames == 0) {
                     // extract once at startup; later frames only re-render the published batch
