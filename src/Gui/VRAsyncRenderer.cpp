@@ -35,12 +35,10 @@ uniform mat4 uWorld;
 out vec3 vN;
 out vec3 vC;
 flat out uint vId;
-out vec3 vNW;
 void main() {
     vN = aNormal;
     vC = aColor;
     vId = aId;
-    vNW = mat3(uWorld) * aNormal;
     gl_Position = uViewProj * uWorld * vec4(aPos, 1.0);
 }
 )GLSL";
@@ -69,16 +67,13 @@ void main() {
 }
 )GLSL";
 
-// id pass: write the flat object id into an integer attachment and the world-space
-// normal into a float attachment (GPU picking)
+// id pass: write the flat object id into an integer attachment (GPU picking);
+// the hit normal is derived on the CPU from the id's stored face normal
 const char* kIdFragShader = R"GLSL(#version 330 core
 flat in uint vId;
-in vec3 vNW;
 layout(location = 0) out uint fId;
-layout(location = 1) out vec3 fNormal;
 void main() {
     fId = vId;
-    fNormal = vNW;
 }
 )GLSL";
 
@@ -336,7 +331,8 @@ long VRAsyncRenderer::currentLineVertexCount()
     return currentLineVerts;
 }
 
-uint32_t VRAsyncRenderer::primitiveId(const SoPath* path, long long part, bool isLine)
+uint32_t VRAsyncRenderer::primitiveId(const SoPath* path, long long part, bool isLine,
+                                      const float* faceNormal)
 {
     const SoNode* node = (path && path->getLength() > 0) ? path->getTail() : nullptr;
     std::lock_guard<std::mutex> idLock(idMutex);
@@ -349,6 +345,9 @@ uint32_t VRAsyncRenderer::primitiveId(const SoPath* path, long long part, bool i
     totalIds++;
     sub.emplace(part, id);
     idPartInfo.emplace(id, std::make_pair(part, isLine));
+    if (faceNormal) {
+        idNormals.emplace(id, std::array<float, 3>{{faceNormal[0], faceNormal[1], faceNormal[2]}});
+    }
     if (path && labelResolver) {
         idLabels.emplace(id, labelResolver(path));
     }
@@ -405,6 +404,7 @@ void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
             // fallback for sources without normals (e.g. the controller .iv):
             // use the face normal, so the shader does not get a zero vector
             SbVec3f faceN = (p[1] - p[0]).cross(p[2] - p[0]);
+            const bool hasFaceN = faceN.normalize() > 0.f;
             for (int i = 0; i < 3; i++) {
                 SbVec3f n;
                 mm.multDirMatrix(vs[i]->getNormal(), n);
@@ -419,7 +419,9 @@ void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
             const SoPath* curPath = a->getCurPath();
             const SoNode* owner = curPath ? curPath->getTail() : nullptr;
             const size_t t = c->triCounter[owner]++;
-            const uint32_t id = self->primitiveId(curPath, facePartOf(owner, t), false);
+            // faceN (scene space) is stored per group id as the pick-hit normal
+            const uint32_t id = self->primitiveId(curPath, facePartOf(owner, t), false,
+                                                  hasFaceN ? &faceN[0] : nullptr);
             for (int i = 0; i < 3; i++) {
                 batch.ids.push_back(id);
             }
@@ -581,17 +583,12 @@ void VRAsyncRenderer::run()
     const GLint idUViewProj = gl.glGetUniformLocation(idProg, "uViewProj");
     const GLint idUWorld = gl.glGetUniformLocation(idProg, "uWorld");
 
-    // id buffer: 256x256 R32UI id + RGB32F normal + depth, rendered with the ortho pick camera
+    // id buffer: 256x256 R32UI id + depth, rendered with the ortho pick camera
     const int idSize = 256;
-    GLuint idTex = 0, idTexN = 0, idFbo = 0, idDepth = 0;
+    GLuint idTex = 0, idFbo = 0, idDepth = 0;
     gl.glGenTextures(1, &idTex);
     gl.glBindTexture(GL_TEXTURE_2D, idTex);
     gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_R32UI, idSize, idSize, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, nullptr);
-    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    gl.glGenTextures(1, &idTexN);
-    gl.glBindTexture(GL_TEXTURE_2D, idTexN);
-    gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, idSize, idSize, 0, GL_RGB, GL_FLOAT, nullptr);
     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     gl.glGenRenderbuffers(1, &idDepth);
@@ -600,10 +597,8 @@ void VRAsyncRenderer::run()
     gl.glGenFramebuffers(1, &idFbo);
     gl.glBindFramebuffer(GL_FRAMEBUFFER, idFbo);
     gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, idTex, 0);
-    gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, idTexN, 0);
     gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, idDepth);
-    const GLenum idDrawBufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
-    gl.glDrawBuffers(2, idDrawBufs);
+    gl.glDrawBuffer(GL_COLOR_ATTACHMENT0);
     gl.glReadBuffer(GL_COLOR_ATTACHMENT0);
     qWarning("VRAsyncRenderer: id fbo status=%x err=%x", gl.glCheckFramebufferStatus(GL_FRAMEBUFFER), gl.glGetError());
 
@@ -754,6 +749,7 @@ void VRAsyncRenderer::run()
 
     Batch local;
     bool uploaded = false;
+    std::unordered_map<uint32_t, std::array<float, 3>> idNormalsLocal;
     Batch ctrlLocal;
     bool ctrlUploaded = false;
     bool ctrlGpuUploaded = false;
@@ -778,6 +774,7 @@ void VRAsyncRenderer::run()
                 currentLineVerts = static_cast<long>(current.lineVertexCount);
                 local = current;
                 uploaded = false;
+                idNormalsLocal = idNormals;
             }
             if (hasCtrlBatch && !ctrlUploaded) {
                 ctrlLocal = ctrlBatch;
@@ -880,12 +877,7 @@ void VRAsyncRenderer::run()
                 }
                 GLuint rid = 0;
                 float depth = 1.f;
-                float nrm[3] = {0.f, 0.f, 0.f};
-                gl.glReadBuffer(GL_COLOR_ATTACHMENT0);
                 gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, &rid);
-                gl.glReadBuffer(GL_COLOR_ATTACHMENT1);
-                gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_RGB, GL_FLOAT, nrm);
-                gl.glReadBuffer(GL_DEPTH_ATTACHMENT);
                 gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
                 gl.glUseProgram(0);
                 gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -899,9 +891,15 @@ void VRAsyncRenderer::run()
                         curPickPoint[0] = o[0] + d[0] / dl * dist;
                         curPickPoint[1] = o[1] + d[1] / dl * dist;
                         curPickPoint[2] = o[2] + d[2] / dl * dist;
-                        curPickNormal[0] = nrm[0];
-                        curPickNormal[1] = nrm[1];
-                        curPickNormal[2] = nrm[2];
+                        // face normal of the picked group (scene space), rotated by the
+                        // current world transform into stage space
+                        auto nit = idNormalsLocal.find(rid);
+                        if (nit != idNormalsLocal.end()) {
+                            const float* n = nit->second.data();
+                            curPickNormal[0] = wm[0] * n[0] + wm[4] * n[1] + wm[8] * n[2];
+                            curPickNormal[1] = wm[1] * n[0] + wm[5] * n[1] + wm[9] * n[2];
+                            curPickNormal[2] = wm[2] * n[0] + wm[6] * n[1] + wm[10] * n[2];
+                        }
                     }
                 }
             }
@@ -1061,7 +1059,6 @@ void VRAsyncRenderer::run()
     gl.glDeleteFramebuffers(1, &idFbo);
     gl.glDeleteRenderbuffers(1, &idDepth);
     gl.glDeleteTextures(1, &idTex);
-    gl.glDeleteTextures(1, &idTexN);
     gl.glDeleteProgram(idProg);
     gl.glDeleteProgram(prog);
     ctx.doneCurrent();

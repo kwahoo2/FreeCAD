@@ -12,6 +12,7 @@
 #include <QThread>
 #include <QSemaphore>
 #include <Inventor/SbViewportRegion.h>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -76,7 +77,8 @@ private:
     struct Batch;
     // stable id for a primitive group (face/edge) of a scene node; part is the
     // face/line index derived from the shape's partIndex/coordIndex fields
-    uint32_t primitiveId(const SoPath* path, long long part, bool isLine);
+    uint32_t primitiveId(const SoPath* path, long long part, bool isLine,
+                         const float* faceNormal = nullptr);
     void extractBatch(SoNode* root, Batch& batch);
 
     struct Batch {
@@ -122,6 +124,7 @@ private:
     std::unordered_map<const SoNode*, std::unordered_map<long long, uint32_t>> idRegistry;
     std::unordered_map<uint32_t, std::string> idLabels;  // id -> object label from the path
     std::unordered_map<uint32_t, std::pair<long long, bool>> idPartInfo;  // id -> (part, isLine)
+    std::unordered_map<uint32_t, std::array<float, 3>> idNormals;  // id -> scene-space face normal
     PathLabelResolver labelResolver;
     size_t totalIds = 0;
 
