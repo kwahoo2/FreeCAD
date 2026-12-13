@@ -113,6 +113,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <set>
 #include <Inventor/SoDB.h>
 #include <Inventor/SoInput.h>
 #include <Inventor/SoSceneManager.h>
@@ -127,6 +128,8 @@
 #include <Inventor/nodes/SoTransform.h>
 #include <Inventor/nodes/SoMatrixTransform.h>
 #include <Inventor/actions/SoRayPickAction.h>
+#include <Inventor/actions/SoCallbackAction.h>
+#include <Inventor/SoPath.h>
 #include <Inventor/actions/SoGLRenderAction.h>
 #include <Inventor/SoPickedPoint.h>
 
@@ -206,6 +209,10 @@ private:
     GLuint mirrorTexture{ 0 };  // single-sample copy of the XR image for the preview widget
     int msaaSamples = 8;
     bool mirrorEnabled = true;
+    class VRAsyncRenderer* asyncRenderer = nullptr;  // async-render PoC (VR_ASYNC_RENDER=1)
+    GLuint asyncTex{ 0 };      // shared color texture: worker renders into it, main blits from it
+    GLuint fboAsyncRead{ 0 };  // main-context FBO with asyncTex attached (blit source)
+    long asyncFrames = 0;                             // frames rendered so far in async mode
     xr::Instance instance;
     xr::SystemId systemId;
     xr::Session session;
@@ -302,6 +309,9 @@ public:
     // returns true with hitPoint set to the closest intersection, in world space.
     bool vrRayPick(const SbVec3f& origin, const SbVec3f& direction, SbVec3f& hitPoint,
                    SbVec3f& hitNormal);
+    // async-render PoC: run SoCallbackAction over the world scene and return
+    // {triangles, lines, points, uniqueObjects} to validate geometry extraction
+    std::vector<long> vrTriStats();
     // GUI root separator (VR menus, ray visuals, labels) to be filled from Python
     // (Mod/VR) and exposed as Gui.VR.guiRoot(); nullptr when VR is off.
     SoSeparator* vrGuiRoot() { return xrSessionStarted ? conMenuSep : nullptr; }

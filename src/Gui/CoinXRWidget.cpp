@@ -36,6 +36,7 @@
 #include "CoinXRWidget.h"
 #include "VRSessionPy.h"
 #include "VRQtOverlay.h"
+#include "VRAsyncRenderer.h"
 
 #include "Base/Exception.h"
 #include "Base/Parameter.h"
@@ -51,6 +52,7 @@ static ParameterGrp::handle vrPrefs()
 #include <Base/Console.h>
 #include <Base/Interpreter.h>
 #include <QGuiApplication>
+#include <QImage>
 #include <QOpenGLContext>
 
 namespace {
@@ -134,6 +136,11 @@ CoinXRWidget::CoinXRWidget() : QOpenGLWidget()
 
 CoinXRWidget::~CoinXRWidget()
 {
+    if (asyncRenderer) {
+        asyncRenderer->stop();
+        delete asyncRenderer;
+        asyncRenderer = nullptr;
+    }
     if (xrTimer) {
         xrTimer->stop();
     }
@@ -153,6 +160,14 @@ CoinXRWidget::~CoinXRWidget()
     if (fboMsaa != 0) {
         glDeleteFramebuffers(1, &fboMsaa);
         fboMsaa = 0;
+    }
+    if (fboAsyncRead != 0) {
+        glDeleteFramebuffers(1, &fboAsyncRead);
+        fboAsyncRead = 0;
+    }
+    if (asyncTex != 0) {
+        glDeleteTextures(1, &asyncTex);
+        asyncTex = 0;
     }
     if (rboColorMsaa != 0) {
         glDeleteRenderbuffers(1, &rboColorMsaa);
@@ -293,6 +308,33 @@ void CoinXRWidget::createXrFramebuffers()
     glBindFramebuffer(GL_FRAMEBUFFER, fbo.id);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, fbo.depthBuffer);
 
+    // async-render PoC: worker thread renders the extracted triangle soup into the
+    // shared MSAA renderbuffers; enable with VR_ASYNC_RENDER=1
+    if (qEnvironmentVariableIsSet("VR_ASYNC_RENDER")) {
+        // Shared single-sample color texture: the worker renders into it (textures are
+        // shared across contexts of a share group), the main thread blits it to the
+        // swapchain via fboAsyncRead.
+        glGenTextures(1, &asyncTex);
+        glBindTexture(GL_TEXTURE_2D, asyncTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glGenFramebuffers(1, &fboAsyncRead);
+        glBindFramebuffer(GL_FRAMEBUFFER, fboAsyncRead);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, asyncTex, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+        asyncRenderer = new VRAsyncRenderer();
+        asyncRenderer->setShareContext(xrContext);
+        // extract the document scene WITHOUT the world transform: the world matrix
+        // is applied per frame as a shader uniform, so locomotion moves the world,
+        // not the baked geometry
+        asyncRenderer->setScene(scene, vpReg);
+        asyncRenderer->setTarget(asyncTex,
+                                 static_cast<int>(m_nRenderWidth), static_cast<int>(m_nRenderHeight));
+        asyncRenderer->start();
+    }
+
     // Mirror texture: single-sample copy of the resolved XR image, drawn by paintGL() in the
     // preview widget (a textured quad is used because glBlitFramebuffer between FBOs owned by
     // two different shared contexts is not allowed on some implementations).
@@ -331,6 +373,93 @@ void CoinXRWidget::renderXrFrame()
             swapchain.acquireSwapchainImage(xr::SwapchainImageAcquireInfo{}, &swapchainIndex);
             swapchain.waitSwapchainImage(xr::SwapchainImageWaitInfo{ xr::Duration::infinite() });
 
+            if (asyncRenderer) {
+                // async-render PoC: the worker thread draws both eyes from the extracted
+                // triangle batch into the shared MSAA renderbuffers; the main thread only
+                // computes the per-eye view-projection matrices and waits for the worker.
+                // World transform (locomotion) is applied per frame on the view side,
+                // not baked into the extracted geometry (scene is extracted without it).
+                for_each_side_index([&](uint32_t eyeIndex) {
+                    const auto& vs = eyeViewStates[eyeIndex];
+                    const float n = nearPlane, f = farPlane;
+                    const float l = n * tanf(vs.fov.angleLeft), r = n * tanf(vs.fov.angleRight);
+                    const float t = n * tanf(vs.fov.angleUp), b = n * tanf(vs.fov.angleDown);
+                    // glFrustum, column-major array
+                    float P[16] = {};
+                    P[0] = 2 * n / (r - l);
+                    P[5] = 2 * n / (t - b);
+                    P[8] = (r + l) / (r - l);
+                    P[9] = (t + b) / (t - b);
+                    P[10] = -(f + n) / (f - n);
+                    P[11] = -1;
+                    P[14] = -2 * f * n / (f - n);
+                    // view matrix from the eye pose, column convention: V = [R^T | -R^T t]
+                    const float qx = vs.pose.orientation.x, qy = vs.pose.orientation.y;
+                    const float qz = vs.pose.orientation.z, qw = vs.pose.orientation.w;
+                    const float px = vs.pose.position.x, py = vs.pose.position.y, pz = vs.pose.position.z;
+                    const float R[9] = {
+                        1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw),
+                        2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw),
+                        2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)
+                    };
+                    float V[16] = {
+                        R[0], R[1], R[2], 0,
+                        R[3], R[4], R[5], 0,
+                        R[6], R[7], R[8], 0,
+                        -(R[0] * px + R[3] * py + R[6] * pz),
+                        -(R[1] * px + R[4] * py + R[7] * pz),
+                        -(R[2] * px + R[5] * py + R[8] * pz), 1
+                    };
+                    // vp = P * V, column-major
+                    float m[16] = {};
+                    for (int c = 0; c < 4; c++) {
+                        for (int r = 0; r < 4; r++) {
+                            for (int k = 0; k < 4; k++) {
+                                m[c * 4 + r] += P[k * 4 + r] * V[c * 4 + k];
+                            }
+                        }
+                    }
+
+                    asyncRenderer->setEyeViewProj(static_cast<int>(eyeIndex), m);
+                });
+                // per-frame world transform goes to the renderer as a uniform-side
+                // matrix (column convention: transpose of the Coin row-vector matrix)
+                {
+                    const SbMatrix wm = worldTransform->matrix.getValue();
+                    float m[16];
+                    for (int c = 0; c < 4; c++) {
+                        for (int r = 0; r < 4; r++) {
+                            m[c * 4 + r] = wm[c][r];
+                        }
+                    }
+                    asyncRenderer->setWorldMatrix(m);
+                }
+                if (asyncFrames == 0) {
+                    // extract once at startup; later frames only re-render the published batch
+                    vpReg.setViewportPixels(0, 0, static_cast<short>(m_nRenderWidth) / 2,
+                                            static_cast<short>(m_nRenderHeight));
+                    asyncRenderer->setScene(scene, vpReg);
+                    asyncRenderer->extractAndPublish();
+                }
+                else {
+                    asyncRenderer->renderPublished();
+                }
+                asyncRenderer->waitDone();
+                asyncFrames++;
+
+                // Qt overlays on top of the worker-rendered image (main context, after done)
+                glBindFramebuffer(GL_FRAMEBUFFER, fboAsyncRead);
+                glViewport(0, 0, static_cast<GLsizei>(m_nRenderWidth), static_cast<GLsizei>(m_nRenderHeight));
+                glEnable(GL_SCISSOR_TEST);
+                if (vrOverlay) {
+                    glScissor(0, 0, static_cast<int32_t>(m_nRenderWidth) / 2, static_cast<int32_t>(m_nRenderHeight));
+                    vrOverlay->drawEye(camera[0]);
+                    glScissor(static_cast<int32_t>(m_nRenderWidth) / 2, 0, static_cast<int32_t>(m_nRenderWidth) / 2, static_cast<int32_t>(m_nRenderHeight));
+                    vrOverlay->drawEye(camera[1]);
+                }
+                glDisable(GL_SCISSOR_TEST);
+            }
+            else {
             // render both eyes into the multisampled framebuffer
             glBindFramebuffer(GL_FRAMEBUFFER, fboMsaa);
             glViewport(0, 0, static_cast<GLsizei>(m_nRenderWidth), static_cast<GLsizei>(m_nRenderHeight));
@@ -363,10 +492,14 @@ void CoinXRWidget::renderXrFrame()
             glDisable(GL_DEPTH_TEST);
             glClearDepth(1.0);
             glDisable(GL_SCISSOR_TEST);
+            }
 
             // Force alpha to 1 (alpha-only clear, RGB untouched): Coin clears the scene with
             // alpha 0 (SoSceneManager::setBackgroundColor uses SbColor4f(color, 0)) and the
             // resolve below copies alpha into the swapchain image / mirror texture.
+            if (asyncRenderer) {
+                glBindFramebuffer(GL_FRAMEBUFFER, fboAsyncRead);
+            }
             glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
             glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
@@ -375,11 +508,22 @@ void CoinXRWidget::renderXrFrame()
             // resolve the MSAA framebuffer into the swapchain image
             glBindFramebuffer(GL_FRAMEBUFFER, fbo.id);
             glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, swapchainImages[swapchainIndex].image, 0);
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, fboMsaa);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, asyncRenderer ? fboAsyncRead : fboMsaa);
             glBlitFramebuffer(
                         0, 0, static_cast<int>(m_nRenderWidth), static_cast<int>(m_nRenderHeight),
                         0, 0, static_cast<int>(m_nRenderWidth), static_cast<int>(m_nRenderHeight),
                         GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+            if (!asyncRenderer) {
+                const char* coinShot = getenv("COIN_SHOT");
+                if (coinShot && coinShot[0]) {
+                    std::vector<unsigned char> buf(static_cast<size_t>(m_nRenderWidth) * m_nRenderHeight * 4);
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo.id);
+                    glReadPixels(0, 0, m_nRenderWidth, m_nRenderHeight, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
+                    QImage img(buf.data(), m_nRenderWidth, m_nRenderHeight, QImage::Format_RGBA8888);
+                    img.mirrored(false, true).save(QString::fromUtf8(coinShot));
+                }
+            }
 
             // copy the resolved image into the mirror texture for the preview widget
             if (mirrorEnabled) {
@@ -1432,6 +1576,52 @@ bool CoinXRWidget::vrRayPick(const SbVec3f& origin, const SbVec3f& direction, Sb
     hitPoint = pickedPoint->getPoint();
     hitNormal = pickedPoint->getNormal();
     return true;
+}
+
+std::vector<long> CoinXRWidget::vrTriStats()
+{
+    // Traverse the world scene with SoCallbackAction and count generated primitives,
+    // keyed by the tail node of the current path (the shape's owner in the scene graph).
+    std::lock_guard<std::mutex> lock(vrMutex);
+    struct Ctx {
+        long tris = 0, lines = 0, points = 0;
+        std::set<const SoNode*> objects;
+    } ctx;
+    SoCallbackAction action(vpReg);
+    action.addTriangleCallback(SoShape::getClassTypeId(),
+        [](void* userdata, SoCallbackAction* a, const SoPrimitiveVertex*,
+           const SoPrimitiveVertex*, const SoPrimitiveVertex*) {
+            auto* c = static_cast<Ctx*>(userdata);
+            c->tris++;
+            const SoPath* p = a->getCurPath();
+            if (p && p->getLength() > 0) {
+                c->objects.insert(p->getTail());
+            }
+        },
+        &ctx);
+    action.addLineSegmentCallback(SoShape::getClassTypeId(),
+        [](void* userdata, SoCallbackAction* a, const SoPrimitiveVertex*,
+           const SoPrimitiveVertex*) {
+            auto* c = static_cast<Ctx*>(userdata);
+            c->lines++;
+            const SoPath* p = a->getCurPath();
+            if (p && p->getLength() > 0) {
+                c->objects.insert(p->getTail());
+            }
+        },
+        &ctx);
+    action.addPointCallback(SoShape::getClassTypeId(),
+        [](void* userdata, SoCallbackAction* a, const SoPrimitiveVertex*) {
+            auto* c = static_cast<Ctx*>(userdata);
+            c->points++;
+            const SoPath* p = a->getCurPath();
+            if (p && p->getLength() > 0) {
+                c->objects.insert(p->getTail());
+            }
+        },
+        &ctx);
+    action.apply(wSep);
+    return {ctx.tris, ctx.lines, ctx.points, static_cast<long>(ctx.objects.size())};
 }
 
 void CoinXRWidget::endXrFrame()

@@ -593,7 +593,7 @@ def _on_world_delta(delta):
 
 
 def _stop():
-    global _ray, _geo_prev, _status_label, _tick_timer, _started, _gui_root
+    global _ray, _geo_prev, _status_label, _tick_timer, _started, _gui_root, _pick_root
     if not _started:
         return
     _started = False

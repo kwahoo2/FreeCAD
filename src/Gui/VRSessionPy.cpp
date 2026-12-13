@@ -217,6 +217,15 @@ void VRSessionPy::init_type()
         "or None. origin/direction in scene space.");
 
     add_varargs_method(
+        "triStats",
+        &VRSessionPy::triStats,
+        "triStats() -> [triangles, lines, points, uniqueObjects]\\n"
+        "--\\n"
+        "\\n"
+        "async-render PoC: extract primitives from the world scene with\\n"
+        "SoCallbackAction and return counts. No rendering involved.");
+
+    add_varargs_method(
         "rayPick",
         &VRSessionPy::rayPick,
         "rayPick(origin, direction) -> dict or None\\n"
@@ -711,6 +720,20 @@ Py::Object VRSessionPy::rayPick(const Py::Tuple& args)
     dict.setItem("point", vec3ToTuple(hit));
     dict.setItem("normal", vec3ToTuple(normal));
     return dict;
+}
+
+Py::Object VRSessionPy::triStats(const Py::Tuple& args)
+{
+    CoinXRWidget* w = activeVrWidget();
+    if (!w) {
+        return Py::None();
+    }
+    auto stats = w->vrTriStats();
+    Py::List list;
+    for (long v : stats) {
+        list.append(Py::Long(v));
+    }
+    return list;
 }
 
 Py::Object VRSessionPy::setWorldTransform(const Py::Tuple& args)

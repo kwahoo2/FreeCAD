@@ -1,0 +1,366 @@
+#include "PreCompiled.h"
+#include "VRAsyncRenderer.h"
+
+#include <QOpenGLContext>
+#include <QOffscreenSurface>
+#include <QOpenGLFunctions_4_5_Core>
+#include <QImage>
+#include <algorithm>
+
+#include <Inventor/SoDB.h>
+#include <Inventor/nodes/SoNode.h>
+#include <Inventor/nodes/SoShape.h>
+#include <Inventor/SoPath.h>
+#include <Inventor/actions/SoCallbackAction.h>
+
+
+#include <Inventor/SbMatrix.h>
+
+namespace {
+
+const char* kVertShader = R"GLSL(#version 330 core
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec3 aColor;
+layout(location=3) in uint aId;
+uniform mat4 uViewProj;
+uniform mat4 uWorld;
+out vec3 vN;
+out vec3 vC;
+flat out uint vId;
+void main() {
+    vN = aNormal;
+    vC = aColor;
+    vId = aId;
+    gl_Position = uViewProj * uWorld * vec4(aPos, 1.0);
+}
+)GLSL";
+
+const char* kFragShader = R"GLSL(#version 330 core
+in vec3 vN;
+in vec3 vC;
+flat in uint vId;
+uniform vec3 uLightDir;
+out vec4 fragColor;
+void main() {
+    float d = max(dot(normalize(vN), -uLightDir), 0.0);
+    vec3 c = vC * (0.25 + 0.75 * d);
+    fragColor = vec4(c, 1.0);
+}
+)GLSL";
+
+GLuint compileShader(QOpenGLFunctions_4_5_Core* gl, GLenum type, const char* src)
+{
+    GLuint sh = gl->glCreateShader(type);
+    gl->glShaderSource(sh, 1, &src, nullptr);
+    gl->glCompileShader(sh);
+    GLint ok = 0;
+    gl->glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        gl->glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
+        qWarning("VRAsyncRenderer: shader compile failed: %s", log);
+        gl->glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+}  // namespace
+
+VRAsyncRenderer::VRAsyncRenderer() = default;
+
+VRAsyncRenderer::~VRAsyncRenderer()
+{
+    stop();
+}
+
+void VRAsyncRenderer::setShareContext(QOpenGLContext* ctx)
+{
+    shareCtx = ctx;
+}
+
+void VRAsyncRenderer::setScene(SoNode* root, const SbViewportRegion& vp)
+{
+    scene = root;
+    vpReg = vp;
+}
+
+void VRAsyncRenderer::setTarget(unsigned tex, int w, int h)
+{
+    colorTex = tex;
+    width = w;
+    height = h;
+}
+
+void VRAsyncRenderer::setEyeViewProj(int eye, const float m[16])
+{
+    std::lock_guard<std::mutex> lock(batchMutex);
+    memcpy(eyeViewProj[eye], m, sizeof(float) * 16);
+}
+
+void VRAsyncRenderer::setWorldMatrix(const float m[16])
+{
+    std::lock_guard<std::mutex> lock(batchMutex);
+    memcpy(worldM, m, sizeof(float) * 16);
+}
+
+long VRAsyncRenderer::currentTriangleCount()
+{
+    std::lock_guard<std::mutex> lock(batchMutex);
+    return currentTris;
+}
+
+void VRAsyncRenderer::extractAndPublish()
+{
+    if (!scene) {
+        return;
+    }
+    Batch batch;
+    struct CbCtx {
+        VRAsyncRenderer* self;
+        Batch* batch;
+    } cbCtx {this, &batch};
+    SoCallbackAction action(vpReg);
+    action.addTriangleCallback(SoShape::getClassTypeId(),
+        [](void* userdata, SoCallbackAction* a, const SoPrimitiveVertex* v0,
+           const SoPrimitiveVertex* v1, const SoPrimitiveVertex* v2) {
+            auto* c = static_cast<CbCtx*>(userdata);
+            VRAsyncRenderer* self = c->self;
+            Batch& batch = *c->batch;
+            const SbMatrix mm = a->getModelMatrix();
+            const SoPrimitiveVertex* vs[3] = {v0, v1, v2};
+            for (int i = 0; i < 3; i++) {
+                SbVec3f p, n;
+                // scene-space position: the world transform node is a sibling of the
+                // extracted scene root, so the model matrix here never contains it;
+                // locomotion is applied per frame via the uWorld uniform instead
+                mm.multVecMatrix(vs[i]->getPoint(), p);
+                mm.multDirMatrix(vs[i]->getNormal(), n);
+                n.normalize();
+                batch.verts.insert(batch.verts.end(),
+                                   {p[0], p[1], p[2], n[0], n[1], n[2],
+                                    0.7f, 0.7f, 0.75f});
+                const SoPath* path = a->getCurPath();
+                uint32_t id = 0;
+                if (path && path->getLength() > 0) {
+                    const SoNode* owner = path->getTail();
+                    std::lock_guard<std::mutex> idLock(self->idMutex);
+                    auto it = self->idRegistry.find(owner);
+                    if (it == self->idRegistry.end()) {
+                        id = static_cast<uint32_t>(self->idRegistry.size() + 1);
+                        self->idRegistry.emplace(owner, id);
+                    }
+                    else {
+                        id = it->second;
+                    }
+                }
+                batch.ids.push_back(id);
+            }
+            batch.vertexCount += 3;
+        },
+        &cbCtx);
+    action.apply(scene);
+    qWarning("VRAsyncRenderer: extracted %zu triangles, %zu objects",
+             batch.vertexCount / 3, idRegistry.size());
+
+    {
+        std::lock_guard<std::mutex> lock(batchMutex);
+        pending = std::move(batch);
+        hasPending = true;
+    }
+    go.release();
+}
+
+bool VRAsyncRenderer::waitDone()
+{
+    return done.tryAcquire(1, 5000);
+}
+
+void VRAsyncRenderer::stop()
+{
+    quitFlag = true;
+    go.release();
+    wait(5000);
+}
+
+void VRAsyncRenderer::run()
+{
+    QOffscreenSurface surface;
+    surface.setFormat(shareCtx->format());
+    surface.create();
+    QOpenGLContext ctx;
+    ctx.setShareContext(shareCtx);
+    ctx.setFormat(shareCtx->format());
+    ctx.create();
+    ctx.makeCurrent(&surface);
+
+    QOpenGLFunctions_4_5_Core gl;
+    gl.initializeOpenGLFunctions();
+
+    GLuint vs = compileShader(&gl, GL_VERTEX_SHADER, kVertShader);
+    GLuint fs = compileShader(&gl, GL_FRAGMENT_SHADER, kFragShader);
+    GLuint prog = gl.glCreateProgram();
+    gl.glAttachShader(prog, vs);
+    gl.glAttachShader(prog, fs);
+    gl.glLinkProgram(prog);
+    GLint ok = 0;
+    gl.glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        gl.glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+        qWarning("VRAsyncRenderer: program link failed: %s", log);
+    }
+    gl.glDeleteShader(vs);
+    gl.glDeleteShader(fs);
+    const GLint uViewProj = gl.glGetUniformLocation(prog, "uViewProj");
+    const GLint uWorld = gl.glGetUniformLocation(prog, "uWorld");
+    const GLint uLightDir = gl.glGetUniformLocation(prog, "uLightDir");
+
+    GLuint vboAttrs = 0, vboIds = 0, vao = 0, fbo = 0, rboDepthLocal = 0;
+    gl.glGenVertexArrays(1, &vao);
+    gl.glGenBuffers(1, &vboAttrs);
+    gl.glGenBuffers(1, &vboIds);
+    // Color target is a texture created on the XR (main) context: textures are shared
+    // between contexts of a share group, renderbuffer-attached FBOs are not portable.
+    // Depth stays worker-local.
+    GLuint rboDepth = 0;
+    gl.glGenRenderbuffers(1, &rboDepth);
+    rboDepthLocal = rboDepth;
+    gl.glBindRenderbuffer(GL_RENDERBUFFER, rboDepth);
+    gl.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+    gl.glGenFramebuffers(1, &fbo);
+    gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    qWarning("VRAsyncRenderer: curCtx valid=%d", QOpenGLContext::currentContext() ? QOpenGLContext::currentContext()->isValid() : 0);
+    GLuint localTex = 0;
+    gl.glGenTextures(1, &localTex);
+    gl.glBindTexture(GL_TEXTURE_2D, localTex);
+    gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    GLuint localFbo = 0;
+    gl.glGenFramebuffers(1, &localFbo);
+    gl.glBindFramebuffer(GL_FRAMEBUFFER, localFbo);
+    gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, localTex, 0);
+    qWarning("VRAsyncRenderer: local fbo status=%x err=%x", gl.glCheckFramebufferStatus(GL_FRAMEBUFFER), gl.glGetError());
+    gl.glDeleteFramebuffers(1, &localFbo);
+    gl.glDeleteTextures(1, &localTex);
+    gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    qWarning("VRAsyncRenderer: isTexture(color)=%d w=%d h=%d", gl.glIsTexture(colorTex), width, height);
+    gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTex, 0);
+    qWarning("VRAsyncRenderer: status color-only=%x err=%x", gl.glCheckFramebufferStatus(GL_FRAMEBUFFER), gl.glGetError());
+    gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rboDepth);
+    qWarning("VRAsyncRenderer: status color+depth=%x err=%x", gl.glCheckFramebufferStatus(GL_FRAMEBUFFER), gl.glGetError());
+
+    gl.glBindVertexArray(vao);
+    const GLsizei stride = 9 * sizeof(float);
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vboAttrs);
+    gl.glEnableVertexAttribArray(0);
+    gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
+    gl.glEnableVertexAttribArray(1);
+    gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
+    gl.glEnableVertexAttribArray(2);
+    gl.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vboIds);
+    gl.glEnableVertexAttribArray(3);
+    gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
+    gl.glBindVertexArray(0);
+
+    ready.release();
+
+    Batch local;
+    bool uploaded = false;
+    long frameNo = 0;
+    for (;;) {
+        go.acquire();
+        if (quitFlag) {
+            break;
+        }
+        ctx.makeCurrent(&surface);
+        {
+            std::lock_guard<std::mutex> lock(batchMutex);
+            if (hasPending) {
+                current = std::move(pending);
+                hasPending = false;
+                hasCurrent = true;
+                currentTris = static_cast<long>(current.vertexCount / 3);
+                local = current;
+                uploaded = false;
+            }
+        }
+        gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        if (!uploaded && local.vertexCount > 0) {
+            gl.glBindBuffer(GL_ARRAY_BUFFER, vboAttrs);
+            gl.glBufferData(GL_ARRAY_BUFFER,
+                            static_cast<GLsizeiptr>(local.verts.size() * sizeof(float)),
+                            local.verts.data(), GL_STATIC_DRAW);
+            gl.glBindBuffer(GL_ARRAY_BUFFER, vboIds);
+            gl.glBufferData(GL_ARRAY_BUFFER,
+                            static_cast<GLsizeiptr>(local.ids.size() * sizeof(uint32_t)),
+                            local.ids.data(), GL_STATIC_DRAW);
+            uploaded = true;
+        }
+        gl.glEnable(GL_DEPTH_TEST);
+        gl.glEnable(GL_CULL_FACE);
+        gl.glClearColor(0.0f, 0.0f, 0.8f, 1.0f);
+        gl.glUseProgram(prog);
+        gl.glUniform3f(uLightDir, -0.4f, 0.8f, 0.45f);
+        float wm[16];
+        {
+            std::lock_guard<std::mutex> lock(batchMutex);
+            memcpy(wm, worldM, sizeof(wm));
+        }
+        gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
+        frameNo++;
+
+        if (frameNo % 40 == 0) {
+            qWarning("VRAsyncRenderer: frame worldM tx=%f ty=%f tz=%f", wm[12], wm[13], wm[14]);
+        }
+        const int halfW = width / 2;
+        for (int eye = 0; eye < 2; eye++) {
+            const int x0 = eye * halfW;
+            gl.glViewport(x0, 0, halfW, height);
+            gl.glScissor(x0, 0, halfW, height);
+            gl.glEnable(GL_SCISSOR_TEST);
+            gl.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            float m[16];
+            {
+                std::lock_guard<std::mutex> lock(batchMutex);
+                memcpy(m, eyeViewProj[eye], sizeof(m));
+            }
+            gl.glUniformMatrix4fv(uViewProj, 1, GL_FALSE, m);
+            gl.glBindVertexArray(vao);
+            gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(local.vertexCount));
+            gl.glBindVertexArray(0);
+            if (asyncDebug && eye == 0) {
+                // debug: draw the same VBO with identity view-proj
+                float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+                gl.glUniformMatrix4fv(uViewProj, 1, GL_FALSE, ident);
+                gl.glDisable(GL_DEPTH_TEST);
+                gl.glBindVertexArray(vao);
+                gl.glDrawArrays(GL_TRIANGLES, 0, 3);
+                gl.glBindVertexArray(0);
+                gl.glEnable(GL_DEPTH_TEST);
+            }
+        }
+        gl.glDisable(GL_SCISSOR_TEST);
+        gl.glUseProgram(0);
+        const char* shotPath = getenv("WORKER_SHOT");
+        if (shotPath && shotPath[0]) {
+            std::vector<unsigned char> buf(static_cast<size_t>(width) * height * 4);
+            gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+            gl.glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
+            QImage img(buf.data(), width, height, QImage::Format_RGBA8888);
+            img.mirrored(false, true).save(QString::fromUtf8(shotPath));
+        }
+
+        ctx.doneCurrent();
+        done.release();
+    }
+    ctx.makeCurrent(&surface);
+    gl.glDeleteFramebuffers(1, &fbo);
+    gl.glDeleteRenderbuffers(1, &rboDepthLocal);
+    gl.glDeleteBuffers(1, &vboAttrs);
+    gl.glDeleteBuffers(1, &vboIds);
+    gl.glDeleteVertexArrays(1, &vao);
+    gl.glDeleteProgram(prog);
+    ctx.doneCurrent();
+}
