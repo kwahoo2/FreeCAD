@@ -94,10 +94,14 @@ private:
     void extractBatchPath(SoPath* path, Batch& batch);  // single-leaf extraction via path
 
     struct Batch {
-        std::vector<float> verts;     // pos3 + normal3 + color3 per triangle vertex (scene space)
+        // vertex layout: pos3 + normal3 + color4 (rgba) = 10 floats, scene space
+        std::vector<float> verts;     // opaque triangle vertices
         std::vector<uint32_t> ids;    // per-vertex object id
         size_t vertexCount = 0;
-        std::vector<float> lineVerts; // pos3 + normal3(unused) + color3 per line vertex (scene space)
+        std::vector<float> tverts;    // transparent triangle vertices (alpha < 1)
+        std::vector<uint32_t> tids;
+        size_t tvertexCount = 0;
+        std::vector<float> lineVerts; // pos3 + normal3(unused) + color4 per line vertex
         std::vector<uint32_t> lineIds;
         size_t lineVertexCount = 0;
     };

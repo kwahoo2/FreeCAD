@@ -20,6 +20,8 @@
 #include <Inventor/actions/SoGetBoundingBoxAction.h>
 #include <Inventor/nodes/SoGroup.h>
 #include <Inventor/nodes/SoSwitch.h>
+#include <Inventor/nodes/SoMaterial.h>
+#include <Inventor/nodes/SoMaterialBinding.h>
 #include <Inventor/fields/SoMFInt32.h>
 #include <Inventor/fields/SoField.h>
 
@@ -32,12 +34,12 @@ namespace {
 const char* kVertShader = R"GLSL(#version 330 core
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
-layout(location=2) in vec3 aColor;
+layout(location=2) in vec4 aColor;
 layout(location=3) in uint aId;
 uniform mat4 uViewProj;
 uniform mat4 uWorld;
 out vec3 vN;
-out vec3 vC;
+out vec4 vC;
 flat out uint vId;
 void main() {
     vN = aNormal;
@@ -49,7 +51,7 @@ void main() {
 
 const char* kFragShader = R"GLSL(#version 330 core
 in vec3 vN;
-in vec3 vC;
+in vec4 vC;
 flat in uint vId;
 uniform vec3 uLightDir;
 uniform uint uHighlightId;
@@ -62,12 +64,12 @@ void main() {
     }
     if (length(vN) < 0.5) {
         // line vertices carry a zero normal: render them unlit
-        fragColor = vec4(vC, 1.0);
+        fragColor = vC;
         return;
     }
     float d = max(dot(normalize(vN), -uLightDir), 0.0);
-    vec3 c = vC * (0.25 + 0.75 * d);
-    fragColor = vec4(c, 1.0);
+    vec3 c = vC.rgb * (0.25 + 0.75 * d);
+    fragColor = vec4(c, vC.a);
 }
 )GLSL";
 
@@ -241,7 +243,7 @@ void buildIcosphere(float radius, int subdivisions, std::vector<float>& verts, s
             const auto& v = base[f[k]];
             // zero normal -> the shader renders the marker unlit
             verts.insert(verts.end(), {v[0] * radius, v[1] * radius, v[2] * radius,
-                                       0.f, 0.f, 0.f, 1.0f, 0.35f, 0.1f});
+                                       0.f, 0.f, 0.f, 1.0f, 0.35f, 0.1f, 1.0f});
             ids.push_back(0xFFFFFFFEu);
         }
     }
@@ -401,10 +403,24 @@ struct VRAsyncRenderer::ExtractCbCtx {
     Batch* batch;
     std::unordered_map<const SoNode*, size_t> triCounter;
     std::unordered_map<const SoNode*, size_t> segCounter;
+    const SoNode* curMat = nullptr;        // current SoMaterial in traversal order
+    const SoNode* curMatBinding = nullptr; // current SoMaterialBinding
 };
 
 void VRAsyncRenderer::setupExtractCallbacks(SoCallbackAction& action, ExtractCbCtx& cbCtx)
 {
+    // track the current material/binding so triangle colors and transparency come
+    // from the model instead of a hardcoded gray
+    action.addPreCallback(SoMaterial::getClassTypeId(),
+        [](void* userdata, SoCallbackAction*, const SoNode* node) -> SoCallbackAction::Response {
+            static_cast<ExtractCbCtx*>(userdata)->curMat = node;
+            return SoCallbackAction::CONTINUE;
+        }, &cbCtx);
+    action.addPreCallback(SoMaterialBinding::getClassTypeId(),
+        [](void* userdata, SoCallbackAction*, const SoNode* node) -> SoCallbackAction::Response {
+            static_cast<ExtractCbCtx*>(userdata)->curMatBinding = node;
+            return SoCallbackAction::CONTINUE;
+        }, &cbCtx);
     action.addTriangleCallback(SoShape::getClassTypeId(),
         [](void* userdata, SoCallbackAction* a, const SoPrimitiveVertex* v0,
            const SoPrimitiveVertex* v1, const SoPrimitiveVertex* v2) {
@@ -424,6 +440,45 @@ void VRAsyncRenderer::setupExtractCallbacks(SoCallbackAction& action, ExtractCbC
             // use the face normal, so the shader does not get a zero vector
             SbVec3f faceN = (p[1] - p[0]).cross(p[2] - p[0]);
             const bool hasFaceN = faceN.normalize() > 0.f;
+            const SoPath* curPath = a->getCurPath();
+            const SoNode* owner = curPath ? curPath->getTail() : nullptr;
+            const size_t t = c->triCounter[owner]++;
+            // material color/alpha for this triangle, honoring the current binding
+            SbColor col(0.7f, 0.7f, 0.75f);
+            float alpha = 1.0f;
+            if (c->curMat) {
+                auto* m = static_cast<const SoMaterial*>(c->curMat);
+                int binding = SoMaterialBinding::OVERALL;
+                if (c->curMatBinding) {
+                    binding = static_cast<const SoMaterialBinding*>(c->curMatBinding)->value.getValue();
+                }
+                size_t mi = 0;
+                if (binding == SoMaterialBinding::PER_FACE ||
+                    binding == SoMaterialBinding::PER_FACE_INDEXED) {
+                    mi = t;
+                }
+                else if (binding == SoMaterialBinding::PER_VERTEX ||
+                         binding == SoMaterialBinding::PER_VERTEX_INDEXED) {
+                    mi = static_cast<size_t>(std::max(0, vs[0]->getMaterialIndex()));
+                }
+                const SoMFColor& dc = m->diffuseColor;
+                if (dc.getNum() > 0) {
+                    col = dc[static_cast<int>(mi < static_cast<size_t>(dc.getNum()) ? mi : 0)];
+                }
+                const SoMFFloat& tr = m->transparency;
+                if (tr.getNum() > 0) {
+                    const int ti = static_cast<int>(mi < static_cast<size_t>(tr.getNum()) ? mi : 0);
+                    alpha = 1.0f - std::min(1.0f, std::max(0.0f, tr[ti]));
+                }
+            }
+            // faceN (scene space) is stored per group id as the pick-hit normal
+            const uint32_t id = self->primitiveId(curPath, facePartOf(owner, t), false,
+                                                  hasFaceN ? &faceN[0] : nullptr);
+            // transparent triangles go to a separate buffer, drawn blended after the
+            // opaque pass with the depth write disabled
+            const bool transparent = alpha < 1.0f;
+            std::vector<float>& dstVerts = transparent ? batch.tverts : batch.verts;
+            std::vector<uint32_t>& dstIds = transparent ? batch.tids : batch.ids;
             for (int i = 0; i < 3; i++) {
                 SbVec3f n;
                 mm.multDirMatrix(vs[i]->getNormal(), n);
@@ -431,20 +486,17 @@ void VRAsyncRenderer::setupExtractCallbacks(SoCallbackAction& action, ExtractCbC
                     n = faceN;
                 }
                 n.normalize();
-                batch.verts.insert(batch.verts.end(),
-                                   {p[i][0], p[i][1], p[i][2], n[0], n[1], n[2],
-                                    0.7f, 0.7f, 0.75f});
+                dstVerts.insert(dstVerts.end(),
+                                {p[i][0], p[i][1], p[i][2], n[0], n[1], n[2],
+                                 col[0], col[1], col[2], alpha});
+                dstIds.push_back(id);
             }
-            const SoPath* curPath = a->getCurPath();
-            const SoNode* owner = curPath ? curPath->getTail() : nullptr;
-            const size_t t = c->triCounter[owner]++;
-            // faceN (scene space) is stored per group id as the pick-hit normal
-            const uint32_t id = self->primitiveId(curPath, facePartOf(owner, t), false,
-                                                  hasFaceN ? &faceN[0] : nullptr);
-            for (int i = 0; i < 3; i++) {
-                batch.ids.push_back(id);
+            if (transparent) {
+                batch.tvertexCount += 3;
             }
-            batch.vertexCount += 3;
+            else {
+                batch.vertexCount += 3;
+            }
         },
         &cbCtx);
     // solid outlines / edges: view providers store them as SoIndexedLineSet
@@ -462,7 +514,7 @@ void VRAsyncRenderer::setupExtractCallbacks(SoCallbackAction& action, ExtractCbC
             // near-black edge color, matching the Coin default line material
             batch.lineVerts.insert(batch.lineVerts.end(),
                                    {p[0], p[1], p[2], 0.f, 0.f, 0.f,
-                                    0.05f, 0.05f, 0.05f});
+                                    0.05f, 0.05f, 0.05f, 1.0f});
         }
         const SoPath* curPath = a->getCurPath();
         const SoNode* owner = curPath ? curPath->getTail() : nullptr;
@@ -608,7 +660,7 @@ void VRAsyncRenderer::extractorLoop()
         }
         Batch b;
         extractBatchPath(path, b);
-        if (b.vertexCount > 0 || b.lineVertexCount > 0) {
+        if (b.vertexCount > 0 || b.tvertexCount > 0 || b.lineVertexCount > 0) {
             std::lock_guard<std::mutex> lock(batchMutex);
             pendingChunks.push_back(std::move(b));
             hasPending = true;
@@ -760,6 +812,7 @@ void VRAsyncRenderer::run()
 
 
     GLuint vboAttrs = 0, vboIds = 0, vao = 0, fbo = 0, rboDepthLocal = 0;
+    GLuint vboTAttrs = 0, vboTIds = 0, vaoT = 0;  // transparent triangles, drawn blended
     GLuint vboLineAttrs = 0, vboLineIds = 0, vaoLines = 0;
     GLuint vboRayAttrs = 0, vboRayIds = 0, vaoRay = 0;
     GLuint vboCtrlAttrs = 0, vboCtrlIds = 0, vaoCtrl = 0;
@@ -767,6 +820,9 @@ void VRAsyncRenderer::run()
     gl.glGenVertexArrays(1, &vao);
     gl.glGenBuffers(1, &vboAttrs);
     gl.glGenBuffers(1, &vboIds);
+    gl.glGenVertexArrays(1, &vaoT);
+    gl.glGenBuffers(1, &vboTAttrs);
+    gl.glGenBuffers(1, &vboTIds);
     gl.glGenVertexArrays(1, &vaoLines);
     gl.glGenBuffers(1, &vboLineAttrs);
     gl.glGenBuffers(1, &vboLineIds);
@@ -809,19 +865,32 @@ void VRAsyncRenderer::run()
     qWarning("VRAsyncRenderer: status color+depth=%x err=%x", gl.glCheckFramebufferStatus(GL_FRAMEBUFFER), gl.glGetError());
 
     gl.glBindVertexArray(vao);
-    const GLsizei stride = 9 * sizeof(float);
+    const GLsizei stride = 10 * sizeof(float);
     gl.glBindBuffer(GL_ARRAY_BUFFER, vboAttrs);
     gl.glEnableVertexAttribArray(0);
     gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
     gl.glEnableVertexAttribArray(1);
     gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
     gl.glEnableVertexAttribArray(2);
-    gl.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
     gl.glBindBuffer(GL_ARRAY_BUFFER, vboIds);
     gl.glEnableVertexAttribArray(3);
     gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
     gl.glBindVertexArray(0);
-    // line geometry uses the same vertex layout (pos3 + normal3 + color3 + id)
+    // transparent triangles use the same vertex layout as the opaque batch
+    gl.glBindVertexArray(vaoT);
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vboTAttrs);
+    gl.glEnableVertexAttribArray(0);
+    gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
+    gl.glEnableVertexAttribArray(1);
+    gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
+    gl.glEnableVertexAttribArray(2);
+    gl.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vboTIds);
+    gl.glEnableVertexAttribArray(3);
+    gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
+    gl.glBindVertexArray(0);
+    // line geometry uses the same vertex layout (pos3 + normal3 + color4 + id)
     gl.glBindVertexArray(vaoLines);
     gl.glBindBuffer(GL_ARRAY_BUFFER, vboLineAttrs);
     gl.glEnableVertexAttribArray(0);
@@ -829,7 +898,7 @@ void VRAsyncRenderer::run()
     gl.glEnableVertexAttribArray(1);
     gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
     gl.glEnableVertexAttribArray(2);
-    gl.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
     gl.glBindBuffer(GL_ARRAY_BUFFER, vboLineIds);
     gl.glEnableVertexAttribArray(3);
     gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
@@ -837,13 +906,13 @@ void VRAsyncRenderer::run()
     // selection ray: 2 vertices updated per frame (dynamic), same layout
     gl.glBindVertexArray(vaoRay);
     gl.glBindBuffer(GL_ARRAY_BUFFER, vboRayAttrs);
-    gl.glBufferData(GL_ARRAY_BUFFER, 2 * 9 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    gl.glBufferData(GL_ARRAY_BUFFER, 2 * 10 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
     gl.glEnableVertexAttribArray(0);
     gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
     gl.glEnableVertexAttribArray(1);
     gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
     gl.glEnableVertexAttribArray(2);
-    gl.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
     gl.glBindBuffer(GL_ARRAY_BUFFER, vboRayIds);
     gl.glBufferData(GL_ARRAY_BUFFER, 2 * sizeof(uint32_t), nullptr, GL_DYNAMIC_DRAW);
     gl.glEnableVertexAttribArray(3);
@@ -857,7 +926,7 @@ void VRAsyncRenderer::run()
     gl.glEnableVertexAttribArray(1);
     gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
     gl.glEnableVertexAttribArray(2);
-    gl.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
     gl.glBindBuffer(GL_ARRAY_BUFFER, vboCtrlIds);
     gl.glEnableVertexAttribArray(3);
     gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
@@ -869,7 +938,7 @@ void VRAsyncRenderer::run()
     gl.glEnableVertexAttribArray(1);
     gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
     gl.glEnableVertexAttribArray(2);
-    gl.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
     gl.glBindBuffer(GL_ARRAY_BUFFER, vboCtrlLineIds);
     gl.glEnableVertexAttribArray(3);
     gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
@@ -878,7 +947,7 @@ void VRAsyncRenderer::run()
     std::vector<float> markerVerts;
     std::vector<uint32_t> markerIds;
     buildIcosphere(0.02f, 2, markerVerts, markerIds);
-    const GLsizei markerVertCount = static_cast<GLsizei>(markerVerts.size() / 9);
+    const GLsizei markerVertCount = static_cast<GLsizei>(markerVerts.size() / 10);
     GLuint vboMarkerAttrs = 0, vboMarkerIds = 0, vaoMarker = 0;
     gl.glGenVertexArrays(1, &vaoMarker);
     gl.glGenBuffers(1, &vboMarkerAttrs);
@@ -893,7 +962,7 @@ void VRAsyncRenderer::run()
     gl.glEnableVertexAttribArray(1);
     gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
     gl.glEnableVertexAttribArray(2);
-    gl.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
     gl.glBindBuffer(GL_ARRAY_BUFFER, vboMarkerIds);
     gl.glBufferData(GL_ARRAY_BUFFER,
                     static_cast<GLsizeiptr>(markerIds.size() * sizeof(uint32_t)),
@@ -926,8 +995,9 @@ void VRAsyncRenderer::run()
 
     Batch local;
     size_t uploadedVerts = 0;
+    size_t uploadedTVerts = 0;
     size_t uploadedLineVerts = 0;
-    GLsizeiptr capAttrs = 0, capIds = 0, capLineAttrs = 0, capLineIds = 0;
+    GLsizeiptr capAttrs = 0, capIds = 0, capTAttrs = 0, capTIds = 0, capLineAttrs = 0, capLineIds = 0;
     std::unordered_map<uint32_t, std::array<float, 3>> idNormalsLocal;
     Batch ctrlLocal;
     bool ctrlUploaded = false;
@@ -953,6 +1023,9 @@ void VRAsyncRenderer::run()
                     local.verts.insert(local.verts.end(), ch.verts.begin(), ch.verts.end());
                     local.ids.insert(local.ids.end(), ch.ids.begin(), ch.ids.end());
                     local.vertexCount += ch.vertexCount;
+                    local.tverts.insert(local.tverts.end(), ch.tverts.begin(), ch.tverts.end());
+                    local.tids.insert(local.tids.end(), ch.tids.begin(), ch.tids.end());
+                    local.tvertexCount += ch.tvertexCount;
                     local.lineVerts.insert(local.lineVerts.end(), ch.lineVerts.begin(), ch.lineVerts.end());
                     local.lineIds.insert(local.lineIds.end(), ch.lineIds.begin(), ch.lineIds.end());
                     local.lineVertexCount += ch.lineVertexCount;
@@ -967,11 +1040,14 @@ void VRAsyncRenderer::run()
             }
         }
         gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        appendBuffer(vboAttrs, capAttrs, 9 * sizeof(float), uploadedVerts, local.vertexCount, local.verts.data());
+        appendBuffer(vboAttrs, capAttrs, 10 * sizeof(float), uploadedVerts, local.vertexCount, local.verts.data());
         appendBuffer(vboIds, capIds, sizeof(uint32_t), uploadedVerts, local.vertexCount, local.ids.data());
-        appendBuffer(vboLineAttrs, capLineAttrs, 9 * sizeof(float), uploadedLineVerts, local.lineVertexCount, local.lineVerts.data());
+        appendBuffer(vboTAttrs, capTAttrs, 10 * sizeof(float), uploadedTVerts, local.tvertexCount, local.tverts.data());
+        appendBuffer(vboTIds, capTIds, sizeof(uint32_t), uploadedTVerts, local.tvertexCount, local.tids.data());
+        appendBuffer(vboLineAttrs, capLineAttrs, 10 * sizeof(float), uploadedLineVerts, local.lineVertexCount, local.lineVerts.data());
         appendBuffer(vboLineIds, capLineIds, sizeof(uint32_t), uploadedLineVerts, local.lineVertexCount, local.lineIds.data());
         uploadedVerts = local.vertexCount;
+        uploadedTVerts = local.tvertexCount;
         uploadedLineVerts = local.lineVertexCount;
         if (ctrlUploaded && !ctrlGpuUploaded) {
             if (ctrlLocal.vertexCount > 0) {
@@ -1047,6 +1123,8 @@ void VRAsyncRenderer::run()
                 gl.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
                 gl.glBindVertexArray(vao);
                 gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(local.vertexCount));
+                gl.glBindVertexArray(vaoT);
+                gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(local.tvertexCount));
                 gl.glBindVertexArray(0);
                 gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, &faceId);
                 gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &faceDepth);
@@ -1061,8 +1139,8 @@ void VRAsyncRenderer::run()
                 float linePoint[3] = {};  // closest point on the winning segment (stage space)
                 if (local.lineVertexCount > 0) {
                     for (size_t k = 0; k + 1 < local.lineVertexCount; k += 2) {
-                        const float* A = &local.lineVerts[k * 9];
-                        const float* B = &local.lineVerts[(k + 1) * 9];
+                        const float* A = &local.lineVerts[k * 10];
+                        const float* B = &local.lineVerts[(k + 1) * 10];
                         // scene-space segment endpoints transformed by uWorld into stage space
                         float ax = wm[0]*A[0] + wm[4]*A[1] + wm[8]*A[2] + wm[12];
                         float ay = wm[1]*A[0] + wm[5]*A[1] + wm[9]*A[2] + wm[13];
@@ -1179,6 +1257,18 @@ void VRAsyncRenderer::run()
             gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(local.vertexCount));
             gl.glBindVertexArray(0);
             gl.glDisable(GL_POLYGON_OFFSET_FILL);
+            // transparent triangles last: alpha blending, no depth write so
+            // overlapping transparent faces do not occlude each other incorrectly
+            if (local.tvertexCount > 0) {
+                gl.glEnable(GL_BLEND);
+                gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                gl.glDepthMask(GL_FALSE);
+                gl.glBindVertexArray(vaoT);
+                gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(local.tvertexCount));
+                gl.glBindVertexArray(0);
+                gl.glDepthMask(GL_TRUE);
+                gl.glDisable(GL_BLEND);
+            }
             if (local.lineVertexCount > 0) {
                 gl.glBindVertexArray(vaoLines);
                 gl.glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(local.lineVertexCount));
@@ -1216,10 +1306,10 @@ void VRAsyncRenderer::run()
                     }
                     // hand 0 cyan, hand 1 yellow; zero normal -> unlit in the shader
                     const float col[2][3] = {{0.2f, 0.7f, 1.0f}, {1.0f, 0.85f, 0.2f}};
-                    float rv[2 * 9] = {
-                        o[0], o[1], o[2], 0, 0, 0, col[h][0], col[h][1], col[h][2],
+                    float rv[2 * 10] = {
+                        o[0], o[1], o[2], 0, 0, 0, col[h][0], col[h][1], col[h][2], 1.0f,
                         ex, ey, ez,
-                        0, 0, 0, col[h][0], col[h][1], col[h][2]
+                        0, 0, 0, col[h][0], col[h][1], col[h][2], 1.0f
                     };
                     const uint32_t rid[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
                     gl.glBindBuffer(GL_ARRAY_BUFFER, vboRayAttrs);
