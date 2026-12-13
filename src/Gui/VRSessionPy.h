@@ -68,6 +68,7 @@ public:
     Py::Object removeEventHandler(const Py::Tuple&); // removeEventHandler(fn)
     Py::Object simulateEvent(const Py::Tuple&);     // simulateEvent(name, hand) -- testing without hardware
     Py::Object rayPick(const Py::Tuple&);           // rayPick(origin, direction) -> {'point': (x,y,z)} or None
+    Py::Object gpuPick(const Py::Tuple&);           // gpuPick() -> {'id': int, 'point': (x,y,z)} or None (async renderer)
     Py::Object triStats(const Py::Tuple&);          // triStats() -> [triangles, lines, points, uniqueObjects]
     Py::Object guiRoot(const Py::Tuple&);           // guiRoot() -> pivy SoSeparator for VR menus/GUI, or None
     Py::Object pickRoot(const Py::Tuple&);         // pickRoot() -> pivy SoSeparator under wSep (ray-pickable VR helpers), or None

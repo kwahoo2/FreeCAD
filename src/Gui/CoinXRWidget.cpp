@@ -1593,6 +1593,19 @@ void CoinXRWidget::vrSetGizmoVisible(bool visible)
     }
 }
 
+bool CoinXRWidget::vrGpuPick(uint32_t& id, SbVec3f& point)
+{
+    if (!asyncRenderer) {
+        return false;
+    }
+    float p[3];
+    if (!asyncRenderer->getLastPick(&id, p)) {
+        return false;
+    }
+    point = SbVec3f(p[0], p[1], p[2]);
+    return true;
+}
+
 bool CoinXRWidget::vrRayPick(const SbVec3f& origin, const SbVec3f& direction, SbVec3f& hitPoint,
                              SbVec3f& hitNormal)
 {

@@ -6,6 +6,8 @@
 #include <QOpenGLFunctions_4_5_Core>
 #include <QImage>
 #include <algorithm>
+#include <array>
+#include <map>
 
 #include <Inventor/SoDB.h>
 #include <Inventor/SoInput.h>
@@ -56,6 +58,121 @@ void main() {
     fragColor = vec4(c, 1.0);
 }
 )GLSL";
+
+// id pass: write the flat object id into an integer attachment (GPU picking)
+const char* kIdFragShader = R"GLSL(#version 330 core
+flat in uint vId;
+layout(location = 0) out uint fId;
+void main() {
+    fId = vId;
+}
+)GLSL";
+
+// perspective/ortho VP from a camera pose: forward = normalized dir, near/far along -Z.
+// Writes a column-major 16-float matrix.
+void lookAtVP(const float origin[3], const float dir[3], float halfWidth, float zn, float zf,
+              float out[16])
+{
+    float f[3] = {dir[0], dir[1], dir[2]};
+    const float fl = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    if (fl > 0.f) { f[0] /= fl; f[1] /= fl; f[2] /= fl; }
+    float u0[3] = {0.f, 1.f, 0.f};
+    if (fabsf(f[1]) > 0.99f) { u0[0] = 1.f; u0[1] = 0.f; u0[2] = 0.f; }
+    // r = normalize(f x u0), u = r x f, b = -f
+    float r[3] = {f[1] * u0[2] - f[2] * u0[1], f[2] * u0[0] - f[0] * u0[2], f[0] * u0[1] - f[1] * u0[0]};
+    const float rl = sqrtf(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    if (rl > 0.f) { r[0] /= rl; r[1] /= rl; r[2] /= rl; }
+    float u[3] = {r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]};
+    float b[3] = {-f[0], -f[1], -f[2]};
+    // view matrix rows r,u,b; column-major array
+    float V[16] = {
+        r[0], u[0], b[0], 0.f,
+        r[1], u[1], b[1], 0.f,
+        r[2], u[2], b[2], 0.f,
+        -(r[0] * origin[0] + r[1] * origin[1] + r[2] * origin[2]),
+        -(u[0] * origin[0] + u[1] * origin[1] + u[2] * origin[2]),
+        -(b[0] * origin[0] + b[1] * origin[1] + b[2] * origin[2]), 1.f
+    };
+    // glOrtho(-a, a, -a, a, zn, zf), column-major
+    const float a = halfWidth;
+    float P[16] = {};
+    P[0] = 1.f / a;
+    P[5] = 1.f / a;
+    P[10] = -2.f / (zf - zn);
+    P[14] = -(zf + zn) / (zf - zn);
+    P[15] = 1.f;
+    for (int c = 0; c < 4; c++) {
+        for (int rr = 0; rr < 4; rr++) {
+            float s = 0.f;
+            for (int k = 0; k < 4; k++) {
+                s += P[k * 4 + rr] * V[c * 4 + k];
+            }
+            out[c * 4 + rr] = s;
+        }
+    }
+}
+
+// procedural icosphere marker: pos3 + normal3 + color3 per vertex, orange, unlit
+void buildIcosphere(float radius, int subdivisions, std::vector<float>& verts, std::vector<uint32_t>& ids)
+{
+    const float t = (1.f + sqrtf(5.f)) / 2.f;
+    std::vector<std::array<float, 3>> base = {
+        {-1, t, 0}, {1, t, 0}, {-1, -t, 0}, {1, -t, 0},
+        {0, -1, t}, {0, 1, t}, {0, -1, -t}, {0, 1, -t},
+        {t, 0, -1}, {t, 0, 1}, {-t, 0, -1}, {-t, 0, 1}
+    };
+    for (auto& v : base) {
+        const float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        v[0] /= l; v[1] /= l; v[2] /= l;
+    }
+    std::vector<std::array<int, 3>> faces = {
+        {0, 11, 5}, {0, 5, 1}, {0, 1, 7}, {0, 7, 10}, {0, 10, 11},
+        {1, 5, 9}, {5, 11, 4}, {11, 10, 2}, {10, 7, 6}, {7, 1, 8},
+        {3, 9, 4}, {3, 4, 2}, {3, 2, 6}, {3, 6, 8}, {3, 8, 9},
+        {4, 9, 5}, {2, 4, 11}, {6, 2, 10}, {8, 6, 7}, {9, 8, 1}
+    };
+    for (int s = 0; s < subdivisions; s++) {
+        std::map<std::pair<int, int>, int> midpointCache;
+        std::vector<std::array<int, 3>> newFaces;
+        auto midpoint = [&](int a, int b) -> int {
+            auto key = std::minmax(a, b);
+            auto it = midpointCache.find(key);
+            if (it != midpointCache.end()) {
+                return it->second;
+            }
+            std::array<float, 3> m = {
+                (base[a][0] + base[b][0]) / 2.f,
+                (base[a][1] + base[b][1]) / 2.f,
+                (base[a][2] + base[b][2]) / 2.f
+            };
+            const float l = sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+            m[0] /= l; m[1] /= l; m[2] /= l;
+            base.push_back(m);
+            const int idx = static_cast<int>(base.size()) - 1;
+            midpointCache[key] = idx;
+            return idx;
+        };
+        for (auto& f : faces) {
+            const int ab = midpoint(f[0], f[1]);
+            const int bc = midpoint(f[1], f[2]);
+            const int ca = midpoint(f[2], f[0]);
+            newFaces.push_back({f[0], ab, ca});
+            newFaces.push_back({f[1], bc, ab});
+            newFaces.push_back({f[2], ca, bc});
+            newFaces.push_back({ab, bc, ca});
+        }
+        faces = std::move(newFaces);
+    }
+    for (auto& f : faces) {
+        for (int k = 0; k < 3; k++) {
+            const auto& v = base[f[k]];
+            // zero normal -> the shader renders the marker unlit
+            verts.insert(verts.end(), {v[0] * radius, v[1] * radius, v[2] * radius,
+                                       0.f, 0.f, 0.f, 1.0f, 0.35f, 0.1f});
+            ids.push_back(0xFFFFFFFEu);
+        }
+    }
+}
 
 GLuint compileShader(QOpenGLFunctions_4_5_Core* gl, GLenum type, const char* src)
 {
@@ -270,6 +387,17 @@ void VRAsyncRenderer::setControllerPose(int hand, const float m[16])
     memcpy(ctrlPose[hand], m, sizeof(float) * 16);
 }
 
+bool VRAsyncRenderer::getLastPick(uint32_t* id, float point[3])
+{
+    std::lock_guard<std::mutex> lock(batchMutex);
+    if (lastPickId == 0) {
+        return false;
+    }
+    *id = lastPickId;
+    memcpy(point, lastPickPoint, sizeof(float) * 3);
+    return true;
+}
+
 bool VRAsyncRenderer::waitDone()
 {
     return done.tryAcquire(1, 5000);
@@ -314,6 +442,35 @@ void VRAsyncRenderer::run()
     const GLint uViewProj = gl.glGetUniformLocation(prog, "uViewProj");
     const GLint uWorld = gl.glGetUniformLocation(prog, "uWorld");
     const GLint uLightDir = gl.glGetUniformLocation(prog, "uLightDir");
+
+    // id program: same vertex shader, integer fragment output (GPU picking)
+    GLuint idFs = compileShader(&gl, GL_FRAGMENT_SHADER, kIdFragShader);
+    GLuint idProg = gl.glCreateProgram();
+    gl.glAttachShader(idProg, vs);
+    gl.glAttachShader(idProg, idFs);
+    gl.glLinkProgram(idProg);
+    gl.glDeleteShader(idFs);
+    const GLint idUViewProj = gl.glGetUniformLocation(idProg, "uViewProj");
+    const GLint idUWorld = gl.glGetUniformLocation(idProg, "uWorld");
+
+    // id buffer: 256x256 R32UI color + depth, rendered with the ortho pick camera
+    const int idSize = 256;
+    GLuint idTex = 0, idFbo = 0, idDepth = 0;
+    gl.glGenTextures(1, &idTex);
+    gl.glBindTexture(GL_TEXTURE_2D, idTex);
+    gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_R32UI, idSize, idSize, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, nullptr);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl.glGenRenderbuffers(1, &idDepth);
+    gl.glBindRenderbuffer(GL_RENDERBUFFER, idDepth);
+    gl.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, idSize, idSize);
+    gl.glGenFramebuffers(1, &idFbo);
+    gl.glBindFramebuffer(GL_FRAMEBUFFER, idFbo);
+    gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, idTex, 0);
+    gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, idDepth);
+    gl.glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    gl.glReadBuffer(GL_COLOR_ATTACHMENT0);
+    qWarning("VRAsyncRenderer: id fbo status=%x err=%x", gl.glCheckFramebufferStatus(GL_FRAMEBUFFER), gl.glGetError());
 
     GLuint vboAttrs = 0, vboIds = 0, vao = 0, fbo = 0, rboDepthLocal = 0;
     GLuint vboLineAttrs = 0, vboLineIds = 0, vaoLines = 0;
@@ -430,6 +587,33 @@ void VRAsyncRenderer::run()
     gl.glEnableVertexAttribArray(3);
     gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
     gl.glBindVertexArray(0);
+    // pick-hit marker: procedural icosphere, posed per frame via uWorld translation
+    std::vector<float> markerVerts;
+    std::vector<uint32_t> markerIds;
+    buildIcosphere(0.02f, 2, markerVerts, markerIds);
+    const GLsizei markerVertCount = static_cast<GLsizei>(markerVerts.size() / 9);
+    GLuint vboMarkerAttrs = 0, vboMarkerIds = 0, vaoMarker = 0;
+    gl.glGenVertexArrays(1, &vaoMarker);
+    gl.glGenBuffers(1, &vboMarkerAttrs);
+    gl.glGenBuffers(1, &vboMarkerIds);
+    gl.glBindVertexArray(vaoMarker);
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vboMarkerAttrs);
+    gl.glBufferData(GL_ARRAY_BUFFER,
+                    static_cast<GLsizeiptr>(markerVerts.size() * sizeof(float)),
+                    markerVerts.data(), GL_STATIC_DRAW);
+    gl.glEnableVertexAttribArray(0);
+    gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
+    gl.glEnableVertexAttribArray(1);
+    gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
+    gl.glEnableVertexAttribArray(2);
+    gl.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vboMarkerIds);
+    gl.glBufferData(GL_ARRAY_BUFFER,
+                    static_cast<GLsizeiptr>(markerIds.size() * sizeof(uint32_t)),
+                    markerIds.data(), GL_STATIC_DRAW);
+    gl.glEnableVertexAttribArray(3);
+    gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
+    gl.glBindVertexArray(0);
 
     ready.release();
 
@@ -438,6 +622,8 @@ void VRAsyncRenderer::run()
     Batch ctrlLocal;
     bool ctrlUploaded = false;
     bool ctrlGpuUploaded = false;
+    uint32_t curPickId = 0;
+    float curPickPoint[3] = {};
     long frameNo = 0;
     for (;;) {
         go.acquire();
@@ -520,6 +706,66 @@ void VRAsyncRenderer::run()
         }
         gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
         frameNo++;
+
+        // GPU pick: orthographic camera attached to the right-hand ray; the center
+        // pixel of the id buffer lies exactly on the ray
+        {
+            float o[3], d[3], len;
+            {
+                std::lock_guard<std::mutex> lock(batchMutex);
+                memcpy(o, rayOrigin[1], sizeof(o));
+                memcpy(d, rayDir[1], sizeof(d));
+                len = rayLen[1];
+            }
+            curPickId = 0;
+            curPickPoint[0] = curPickPoint[1] = curPickPoint[2] = 0.f;
+            if (len > 0.f && local.vertexCount > 0) {
+                float vp[16];
+                lookAtVP(o, d, 0.05f, 0.0f, len, vp);
+                gl.glBindFramebuffer(GL_FRAMEBUFFER, idFbo);
+                gl.glViewport(0, 0, idSize, idSize);
+                gl.glDisable(GL_SCISSOR_TEST);
+                gl.glClearColor(0.f, 0.f, 0.f, 0.f);
+                gl.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                gl.glUseProgram(idProg);
+                gl.glUniformMatrix4fv(idUViewProj, 1, GL_FALSE, vp);
+                gl.glUniformMatrix4fv(idUWorld, 1, GL_FALSE, wm);
+                gl.glEnable(GL_DEPTH_TEST);
+                gl.glBindVertexArray(vao);
+                gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(local.vertexCount));
+                gl.glBindVertexArray(0);
+                if (local.lineVertexCount > 0) {
+                    gl.glBindVertexArray(vaoLines);
+                    gl.glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(local.lineVertexCount));
+                    gl.glBindVertexArray(0);
+                }
+                GLuint rid = 0;
+                float depth = 1.f;
+                gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, &rid);
+                gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+                gl.glUseProgram(0);
+                gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                if (rid != 0 && depth < 1.f) {
+                    const float dl = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                    if (dl > 1e-6f) {
+                        // ortho with zn=0, zf=len: view-space distance = len * depth
+                        const float dist = len * depth;
+                        curPickId = rid;
+                        curPickPoint[0] = o[0] + d[0] / dl * dist;
+                        curPickPoint[1] = o[1] + d[1] / dl * dist;
+                        curPickPoint[2] = o[2] + d[2] / dl * dist;
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(batchMutex);
+                lastPickId = curPickId;
+                memcpy(lastPickPoint, curPickPoint, sizeof(curPickPoint));
+            }
+            // the id pass clears with (0,0,0,0) and unbinds the program; restore both
+            gl.glClearColor(0.0f, 0.0f, 0.8f, 1.0f);
+            gl.glUseProgram(prog);
+        }
 
         if (frameNo % 40 == 0) {
             qWarning("VRAsyncRenderer: frame worldM tx=%f ty=%f tz=%f", wm[12], wm[13], wm[14]);
@@ -605,6 +851,16 @@ void VRAsyncRenderer::run()
                 }
                 gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
             }
+            // pick-hit marker sphere at the intersection point (stage space)
+            if (curPickId != 0) {
+                float tm[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0,
+                                curPickPoint[0], curPickPoint[1], curPickPoint[2], 1};
+                gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, tm);
+                gl.glBindVertexArray(vaoMarker);
+                gl.glDrawArrays(GL_TRIANGLES, 0, markerVertCount);
+                gl.glBindVertexArray(0);
+                gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
+            }
             if (asyncDebug && eye == 0) {
                 // debug: draw the same VBO with identity view-proj
                 float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
@@ -648,6 +904,13 @@ void VRAsyncRenderer::run()
     gl.glDeleteBuffers(1, &vboCtrlLineAttrs);
     gl.glDeleteBuffers(1, &vboCtrlLineIds);
     gl.glDeleteVertexArrays(1, &vaoCtrlLines);
+    gl.glDeleteBuffers(1, &vboMarkerAttrs);
+    gl.glDeleteBuffers(1, &vboMarkerIds);
+    gl.glDeleteVertexArrays(1, &vaoMarker);
+    gl.glDeleteFramebuffers(1, &idFbo);
+    gl.glDeleteRenderbuffers(1, &idDepth);
+    gl.glDeleteTextures(1, &idTex);
+    gl.glDeleteProgram(idProg);
     gl.glDeleteProgram(prog);
     ctx.doneCurrent();
 }

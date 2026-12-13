@@ -312,6 +312,9 @@ public:
     // async-render PoC: run SoCallbackAction over the world scene and return
     // {triangles, lines, points, uniqueObjects} to validate geometry extraction
     std::vector<long> vrTriStats();
+    // async-render PoC: latest GPU-side pick (orthographic camera on the right-hand
+    // ray); returns true with id + hit point in stage space when the ray hit something
+    bool vrGpuPick(uint32_t& id, SbVec3f& point);
     // GUI root separator (VR menus, ray visuals, labels) to be filled from Python
     // (Mod/VR) and exposed as Gui.VR.guiRoot(); nullptr when VR is off.
     SoSeparator* vrGuiRoot() { return xrSessionStarted ? conMenuSep : nullptr; }

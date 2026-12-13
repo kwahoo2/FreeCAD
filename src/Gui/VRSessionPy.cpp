@@ -217,6 +217,18 @@ void VRSessionPy::init_type()
         "or None. origin/direction in scene space.");
 
     add_varargs_method(
+        "gpuPick",
+        &VRSessionPy::gpuPick,
+        "gpuPick() -> dict or None\\n"
+        "--\\n"
+        "\\n"
+        "async-render PoC: latest GPU-side pick result. The worker renders object\\n"
+        "ids with an orthographic camera attached to the right-hand controller ray\\n"
+        "and reads back the center pixel. Returns {'id': int, 'point': (x, y, z)}\\n"
+        "with the point in stage space, or None when the ray hits nothing (or the\\n"
+        "async renderer is off).");
+
+    add_varargs_method(
         "triStats",
         &VRSessionPy::triStats,
         "triStats() -> [triangles, lines, points, uniqueObjects]\\n"
@@ -719,6 +731,23 @@ Py::Object VRSessionPy::rayPick(const Py::Tuple& args)
     Py::Dict dict;
     dict.setItem("point", vec3ToTuple(hit));
     dict.setItem("normal", vec3ToTuple(normal));
+    return dict;
+}
+
+Py::Object VRSessionPy::gpuPick(const Py::Tuple& args)
+{
+    CoinXRWidget* w = activeVrWidget();
+    if (!w) {
+        return Py::None();
+    }
+    uint32_t id = 0;
+    SbVec3f point;
+    if (!w->vrGpuPick(id, point)) {
+        return Py::None();
+    }
+    Py::Dict dict;
+    dict.setItem("id", Py::Long(static_cast<long>(id)));
+    dict.setItem("point", vec3ToTuple(point));
     return dict;
 }
 

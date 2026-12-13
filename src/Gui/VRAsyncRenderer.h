@@ -38,6 +38,10 @@ public:
     // pose is a stage-space matrix, column-major
     bool loadControllerModel(const char* path);
     void setControllerPose(int hand, const float m[16]);
+    // latest GPU-side pick: an orthographic camera attached to the right-hand ray
+    // renders object ids into an id buffer; the center pixel gives id + depth.
+    // Returns false when the ray hit nothing. Point is in stage space.
+    bool getLastPick(uint32_t* id, float point[3]);
 
     // producer side (main thread): extract the scene and publish the batch
     void extractAndPublish();
@@ -85,6 +89,8 @@ private:
     SoNode* ctrlScene = nullptr;
     Batch ctrlBatch;
     bool hasCtrlBatch = false;
+    uint32_t lastPickId = 0;
+    float lastPickPoint[3] = {};
 
     std::mutex batchMutex;
     Batch pending;
