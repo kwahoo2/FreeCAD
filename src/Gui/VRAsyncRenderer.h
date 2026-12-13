@@ -40,17 +40,23 @@ public:
     bool waitDone();
     void stop();
 
-    // number of extracted triangles in the current batch (for tests)
+    // number of extracted triangles/line vertices in the current batch (for tests)
     long currentTriangleCount();
+    long currentLineVertexCount();
 
 protected:
     void run() override;
 
 private:
+    uint32_t objectIdForPath(const SoPath* path);
+
     struct Batch {
-        std::vector<float> verts;     // pos3 + normal3 + color3 per vertex (scene space)
+        std::vector<float> verts;     // pos3 + normal3 + color3 per triangle vertex (scene space)
         std::vector<uint32_t> ids;    // per-vertex object id
         size_t vertexCount = 0;
+        std::vector<float> lineVerts; // pos3 + normal3(unused) + color3 per line vertex (scene space)
+        std::vector<uint32_t> lineIds;
+        size_t lineVertexCount = 0;
     };
 
     QOpenGLContext* shareCtx = nullptr;
@@ -67,6 +73,7 @@ private:
     Batch current;
     bool hasCurrent = false;
     long currentTris = 0;
+    long currentLineVerts = 0;
 
     std::mutex idMutex;
     std::unordered_map<const SoNode*, uint32_t> idRegistry;

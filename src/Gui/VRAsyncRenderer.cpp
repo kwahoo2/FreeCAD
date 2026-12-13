@@ -10,6 +10,8 @@
 #include <Inventor/SoDB.h>
 #include <Inventor/nodes/SoNode.h>
 #include <Inventor/nodes/SoShape.h>
+#include <Inventor/nodes/SoLineSet.h>
+#include <Inventor/nodes/SoIndexedLineSet.h>
 #include <Inventor/SoPath.h>
 #include <Inventor/actions/SoCallbackAction.h>
 
@@ -43,6 +45,11 @@ flat in uint vId;
 uniform vec3 uLightDir;
 out vec4 fragColor;
 void main() {
+    if (length(vN) < 0.5) {
+        // line vertices carry a zero normal: render them unlit
+        fragColor = vec4(vC, 1.0);
+        return;
+    }
     float d = max(dot(normalize(vN), -uLightDir), 0.0);
     vec3 c = vC * (0.25 + 0.75 * d);
     fragColor = vec4(c, 1.0);
@@ -111,6 +118,30 @@ long VRAsyncRenderer::currentTriangleCount()
     return currentTris;
 }
 
+long VRAsyncRenderer::currentLineVertexCount()
+{
+    std::lock_guard<std::mutex> lock(batchMutex);
+    return currentLineVerts;
+}
+
+uint32_t VRAsyncRenderer::objectIdForPath(const SoPath* path)
+{
+    uint32_t id = 0;
+    if (path && path->getLength() > 0) {
+        const SoNode* owner = path->getTail();
+        std::lock_guard<std::mutex> idLock(idMutex);
+        auto it = idRegistry.find(owner);
+        if (it == idRegistry.end()) {
+            id = static_cast<uint32_t>(idRegistry.size() + 1);
+            idRegistry.emplace(owner, id);
+        }
+        else {
+            id = it->second;
+        }
+    }
+    return id;
+}
+
 void VRAsyncRenderer::extractAndPublish()
 {
     if (!scene) {
@@ -141,28 +172,36 @@ void VRAsyncRenderer::extractAndPublish()
                 batch.verts.insert(batch.verts.end(),
                                    {p[0], p[1], p[2], n[0], n[1], n[2],
                                     0.7f, 0.7f, 0.75f});
-                const SoPath* path = a->getCurPath();
-                uint32_t id = 0;
-                if (path && path->getLength() > 0) {
-                    const SoNode* owner = path->getTail();
-                    std::lock_guard<std::mutex> idLock(self->idMutex);
-                    auto it = self->idRegistry.find(owner);
-                    if (it == self->idRegistry.end()) {
-                        id = static_cast<uint32_t>(self->idRegistry.size() + 1);
-                        self->idRegistry.emplace(owner, id);
-                    }
-                    else {
-                        id = it->second;
-                    }
-                }
-                batch.ids.push_back(id);
+                batch.ids.push_back(self->objectIdForPath(a->getCurPath()));
             }
             batch.vertexCount += 3;
         },
         &cbCtx);
+    // solid outlines / edges: view providers store them as SoIndexedLineSet
+    // (SoBrepEdgeSet) or plain SoLineSet; both are extracted as line segments
+    auto lineCb = [](void* userdata, SoCallbackAction* a, const SoPrimitiveVertex* v0,
+                     const SoPrimitiveVertex* v1) {
+        auto* c = static_cast<CbCtx*>(userdata);
+        VRAsyncRenderer* self = c->self;
+        Batch& batch = *c->batch;
+        const SbMatrix mm = a->getModelMatrix();
+        const SoPrimitiveVertex* vs[2] = {v0, v1};
+        for (int i = 0; i < 2; i++) {
+            SbVec3f p;
+            mm.multVecMatrix(vs[i]->getPoint(), p);
+            // near-black edge color, matching the Coin default line material
+            batch.lineVerts.insert(batch.lineVerts.end(),
+                                   {p[0], p[1], p[2], 0.f, 0.f, 0.f,
+                                    0.05f, 0.05f, 0.05f});
+            batch.lineIds.push_back(self->objectIdForPath(a->getCurPath()));
+        }
+        batch.lineVertexCount += 2;
+    };
+    action.addLineSegmentCallback(SoIndexedLineSet::getClassTypeId(), lineCb, &cbCtx);
+    action.addLineSegmentCallback(SoLineSet::getClassTypeId(), lineCb, &cbCtx);
     action.apply(scene);
-    qWarning("VRAsyncRenderer: extracted %zu triangles, %zu objects",
-             batch.vertexCount / 3, idRegistry.size());
+    qWarning("VRAsyncRenderer: extracted %zu triangles, %zu line vertices, %zu objects",
+             batch.vertexCount / 3, batch.lineVertexCount, idRegistry.size());
 
     {
         std::lock_guard<std::mutex> lock(batchMutex);
@@ -218,9 +257,13 @@ void VRAsyncRenderer::run()
     const GLint uLightDir = gl.glGetUniformLocation(prog, "uLightDir");
 
     GLuint vboAttrs = 0, vboIds = 0, vao = 0, fbo = 0, rboDepthLocal = 0;
+    GLuint vboLineAttrs = 0, vboLineIds = 0, vaoLines = 0;
     gl.glGenVertexArrays(1, &vao);
     gl.glGenBuffers(1, &vboAttrs);
     gl.glGenBuffers(1, &vboIds);
+    gl.glGenVertexArrays(1, &vaoLines);
+    gl.glGenBuffers(1, &vboLineAttrs);
+    gl.glGenBuffers(1, &vboLineIds);
     // Color target is a texture created on the XR (main) context: textures are shared
     // between contexts of a share group, renderbuffer-attached FBOs are not portable.
     // Depth stays worker-local.
@@ -263,6 +306,19 @@ void VRAsyncRenderer::run()
     gl.glEnableVertexAttribArray(3);
     gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
     gl.glBindVertexArray(0);
+    // line geometry uses the same vertex layout (pos3 + normal3 + color3 + id)
+    gl.glBindVertexArray(vaoLines);
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vboLineAttrs);
+    gl.glEnableVertexAttribArray(0);
+    gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
+    gl.glEnableVertexAttribArray(1);
+    gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
+    gl.glEnableVertexAttribArray(2);
+    gl.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vboLineIds);
+    gl.glEnableVertexAttribArray(3);
+    gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
+    gl.glBindVertexArray(0);
 
     ready.release();
 
@@ -282,20 +338,33 @@ void VRAsyncRenderer::run()
                 hasPending = false;
                 hasCurrent = true;
                 currentTris = static_cast<long>(current.vertexCount / 3);
+                currentLineVerts = static_cast<long>(current.lineVertexCount);
                 local = current;
                 uploaded = false;
             }
         }
         gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        if (!uploaded && local.vertexCount > 0) {
-            gl.glBindBuffer(GL_ARRAY_BUFFER, vboAttrs);
-            gl.glBufferData(GL_ARRAY_BUFFER,
-                            static_cast<GLsizeiptr>(local.verts.size() * sizeof(float)),
-                            local.verts.data(), GL_STATIC_DRAW);
-            gl.glBindBuffer(GL_ARRAY_BUFFER, vboIds);
-            gl.glBufferData(GL_ARRAY_BUFFER,
-                            static_cast<GLsizeiptr>(local.ids.size() * sizeof(uint32_t)),
-                            local.ids.data(), GL_STATIC_DRAW);
+        if (!uploaded) {
+            if (local.vertexCount > 0) {
+                gl.glBindBuffer(GL_ARRAY_BUFFER, vboAttrs);
+                gl.glBufferData(GL_ARRAY_BUFFER,
+                                static_cast<GLsizeiptr>(local.verts.size() * sizeof(float)),
+                                local.verts.data(), GL_STATIC_DRAW);
+                gl.glBindBuffer(GL_ARRAY_BUFFER, vboIds);
+                gl.glBufferData(GL_ARRAY_BUFFER,
+                                static_cast<GLsizeiptr>(local.ids.size() * sizeof(uint32_t)),
+                                local.ids.data(), GL_STATIC_DRAW);
+            }
+            if (local.lineVertexCount > 0) {
+                gl.glBindBuffer(GL_ARRAY_BUFFER, vboLineAttrs);
+                gl.glBufferData(GL_ARRAY_BUFFER,
+                                static_cast<GLsizeiptr>(local.lineVerts.size() * sizeof(float)),
+                                local.lineVerts.data(), GL_STATIC_DRAW);
+                gl.glBindBuffer(GL_ARRAY_BUFFER, vboLineIds);
+                gl.glBufferData(GL_ARRAY_BUFFER,
+                                static_cast<GLsizeiptr>(local.lineIds.size() * sizeof(uint32_t)),
+                                local.lineIds.data(), GL_STATIC_DRAW);
+            }
             uploaded = true;
         }
         gl.glEnable(GL_DEPTH_TEST);
@@ -327,9 +396,18 @@ void VRAsyncRenderer::run()
                 memcpy(m, eyeViewProj[eye], sizeof(m));
             }
             gl.glUniformMatrix4fv(uViewProj, 1, GL_FALSE, m);
+            // push filled triangles slightly back so edge lines win the depth test
+            gl.glEnable(GL_POLYGON_OFFSET_FILL);
+            gl.glPolygonOffset(1.0f, 1.0f);
             gl.glBindVertexArray(vao);
             gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(local.vertexCount));
             gl.glBindVertexArray(0);
+            gl.glDisable(GL_POLYGON_OFFSET_FILL);
+            if (local.lineVertexCount > 0) {
+                gl.glBindVertexArray(vaoLines);
+                gl.glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(local.lineVertexCount));
+                gl.glBindVertexArray(0);
+            }
             if (asyncDebug && eye == 0) {
                 // debug: draw the same VBO with identity view-proj
                 float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
@@ -361,6 +439,9 @@ void VRAsyncRenderer::run()
     gl.glDeleteBuffers(1, &vboAttrs);
     gl.glDeleteBuffers(1, &vboIds);
     gl.glDeleteVertexArrays(1, &vao);
+    gl.glDeleteBuffers(1, &vboLineAttrs);
+    gl.glDeleteBuffers(1, &vboLineIds);
+    gl.glDeleteVertexArrays(1, &vaoLines);
     gl.glDeleteProgram(prog);
     ctx.doneCurrent();
 }
