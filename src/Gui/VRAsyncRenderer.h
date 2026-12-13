@@ -60,7 +60,9 @@ protected:
 
 private:
     struct Batch;
-    uint32_t objectIdForPath(const SoPath* path);
+    // stable id for a primitive group (face/edge) of a scene node; part is the
+    // face/line index derived from the shape's partIndex/coordIndex fields
+    uint32_t primitiveId(const SoNode* node, long long part);
     void extractBatch(SoNode* root, Batch& batch);
 
     struct Batch {
@@ -101,7 +103,8 @@ private:
     long currentLineVerts = 0;
 
     std::mutex idMutex;
-    std::unordered_map<const SoNode*, uint32_t> idRegistry;
+    std::unordered_map<const SoNode*, std::unordered_map<long long, uint32_t>> idRegistry;
+    size_t totalIds = 0;
 
     QSemaphore go {0};
     QSemaphore done {0};

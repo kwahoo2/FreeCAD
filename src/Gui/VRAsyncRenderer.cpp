@@ -17,6 +17,8 @@
 #include <Inventor/nodes/SoIndexedLineSet.h>
 #include <Inventor/SoPath.h>
 #include <Inventor/actions/SoCallbackAction.h>
+#include <Inventor/fields/SoMFInt32.h>
+#include <Inventor/fields/SoField.h>
 
 
 #include <Inventor/SbMatrix.h>
@@ -46,8 +48,14 @@ in vec3 vN;
 in vec3 vC;
 flat in uint vId;
 uniform vec3 uLightDir;
+uniform uint uHighlightId;
 out vec4 fragColor;
 void main() {
+    // preselection: every primitive sharing the picked id is drawn green
+    if (uHighlightId != 0u && vId == uHighlightId) {
+        fragColor = vec4(0.1, 1.0, 0.2, 1.0);
+        return;
+    }
     if (length(vN) < 0.5) {
         // line vertices carry a zero normal: render them unlit
         fragColor = vec4(vC, 1.0);
@@ -67,6 +75,66 @@ void main() {
     fId = vId;
 }
 )GLSL";
+
+// read an SoMFInt32 field by name from any shape node (e.g. partIndex on SoBrepFaceSet)
+const SoMFInt32* findMFInt32Field(const SoNode* node, const char* name)
+{
+    if (!node) {
+        return nullptr;
+    }
+    SoField* f = node->getField(SbName(name));
+    if (f && f->isOfType(SoMFInt32::getClassTypeId())) {
+        return static_cast<const SoMFInt32*>(f);
+    }
+    return nullptr;
+}
+
+// face index of the triIndex-th triangle: partIndex entries are triangle counts per
+// face (SoBrepFaceSet semantics); -1 when the shape has no partIndex field
+long long facePartOf(const SoNode* node, size_t triIndex)
+{
+    const SoMFInt32* pi = findMFInt32Field(node, "partIndex");
+    if (!pi || pi->getNum() == 0) {
+        return -1;
+    }
+    size_t acc = 0;
+    for (int i = 0; i < pi->getNum(); i++) {
+        acc += static_cast<size_t>((*pi)[i]);
+        if (triIndex < acc) {
+            return i;
+        }
+    }
+    return pi->getNum() - 1;
+}
+
+// line index of the segIndex-th segment: walk coordIndex (vertex counts, -1 terminated)
+long long linePartOf(const SoNode* node, size_t segIndex)
+{
+    const SoMFInt32* ci = findMFInt32Field(node, "coordIndex");
+    if (!ci) {
+        return static_cast<long long>(segIndex);
+    }
+    size_t segs = 0;
+    long long line = 0;
+    int i = 0;
+    while (i < ci->getNum()) {
+        int cnt = 0;
+        while (i < ci->getNum() && (*ci)[i] >= 0) {
+            i++;
+            cnt++;
+        }
+        if (i < ci->getNum()) {
+            i++;  // skip the -1 terminator
+        }
+        const size_t lineSegs = cnt > 0 ? static_cast<size_t>(cnt - 1) : 0;
+        if (segIndex < segs + lineSegs) {
+            return line;
+        }
+        segs += lineSegs;
+        line++;
+    }
+    return line > 0 ? line - 1 : 0;
+}
 
 // perspective/ortho VP from a camera pose: forward = normalized dir, near/far along -Z.
 // Writes a column-major 16-float matrix.
@@ -253,21 +321,17 @@ long VRAsyncRenderer::currentLineVertexCount()
     return currentLineVerts;
 }
 
-uint32_t VRAsyncRenderer::objectIdForPath(const SoPath* path)
+uint32_t VRAsyncRenderer::primitiveId(const SoNode* node, long long part)
 {
-    uint32_t id = 0;
-    if (path && path->getLength() > 0) {
-        const SoNode* owner = path->getTail();
-        std::lock_guard<std::mutex> idLock(idMutex);
-        auto it = idRegistry.find(owner);
-        if (it == idRegistry.end()) {
-            id = static_cast<uint32_t>(idRegistry.size() + 1);
-            idRegistry.emplace(owner, id);
-        }
-        else {
-            id = it->second;
-        }
+    std::lock_guard<std::mutex> idLock(idMutex);
+    auto& sub = idRegistry[node];
+    auto it = sub.find(part);
+    if (it != sub.end()) {
+        return it->second;
     }
+    const uint32_t id = static_cast<uint32_t>(totalIds + 1);
+    totalIds++;
+    sub.emplace(part, id);
     return id;
 }
 
@@ -276,7 +340,9 @@ void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
     struct CbCtx {
         VRAsyncRenderer* self;
         Batch* batch;
-    } cbCtx {this, &batch};
+        std::unordered_map<const SoNode*, size_t> triCounter;
+        std::unordered_map<const SoNode*, size_t> segCounter;
+    } cbCtx {this, &batch, {}, {}};
     SoCallbackAction action(vpReg);
     action.addTriangleCallback(SoShape::getClassTypeId(),
         [](void* userdata, SoCallbackAction* a, const SoPrimitiveVertex* v0,
@@ -306,7 +372,12 @@ void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
                 batch.verts.insert(batch.verts.end(),
                                    {p[i][0], p[i][1], p[i][2], n[0], n[1], n[2],
                                     0.7f, 0.7f, 0.75f});
-                batch.ids.push_back(self->objectIdForPath(a->getCurPath()));
+            }
+            const SoNode* owner = a->getCurPath() ? a->getCurPath()->getTail() : nullptr;
+            const size_t t = c->triCounter[owner]++;
+            const uint32_t id = self->primitiveId(owner, facePartOf(owner, t));
+            for (int i = 0; i < 3; i++) {
+                batch.ids.push_back(id);
             }
             batch.vertexCount += 3;
         },
@@ -327,7 +398,12 @@ void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
             batch.lineVerts.insert(batch.lineVerts.end(),
                                    {p[0], p[1], p[2], 0.f, 0.f, 0.f,
                                     0.05f, 0.05f, 0.05f});
-            batch.lineIds.push_back(self->objectIdForPath(a->getCurPath()));
+        }
+        const SoNode* owner = a->getCurPath() ? a->getCurPath()->getTail() : nullptr;
+        const size_t s = c->segCounter[owner]++;
+        const uint32_t id = self->primitiveId(owner, linePartOf(owner, s));
+        for (int i = 0; i < 2; i++) {
+            batch.lineIds.push_back(id);
         }
         batch.lineVertexCount += 2;
     };
@@ -343,8 +419,11 @@ void VRAsyncRenderer::extractAndPublish()
     }
     Batch batch;
     extractBatch(scene, batch);
-    qWarning("VRAsyncRenderer: extracted %zu triangles, %zu line vertices, %zu objects",
-             batch.vertexCount / 3, batch.lineVertexCount, idRegistry.size());
+    {
+        std::lock_guard<std::mutex> idLock(idMutex);
+        qWarning("VRAsyncRenderer: extracted %zu triangles, %zu line vertices, %zu primitive groups",
+                 batch.vertexCount / 3, batch.lineVertexCount, totalIds);
+    }
 
     {
         std::lock_guard<std::mutex> lock(batchMutex);
@@ -442,6 +521,7 @@ void VRAsyncRenderer::run()
     const GLint uViewProj = gl.glGetUniformLocation(prog, "uViewProj");
     const GLint uWorld = gl.glGetUniformLocation(prog, "uWorld");
     const GLint uLightDir = gl.glGetUniformLocation(prog, "uLightDir");
+    const GLint uHighlightId = gl.glGetUniformLocation(prog, "uHighlightId");
 
     // id program: same vertex shader, integer fragment output (GPU picking)
     GLuint idFs = compileShader(&gl, GL_FRAGMENT_SHADER, kIdFragShader);
@@ -624,6 +704,7 @@ void VRAsyncRenderer::run()
     bool ctrlGpuUploaded = false;
     uint32_t curPickId = 0;
     float curPickPoint[3] = {};
+    float curPickDist = 0.f;
     long frameNo = 0;
     for (;;) {
         go.acquire();
@@ -719,6 +800,7 @@ void VRAsyncRenderer::run()
             }
             curPickId = 0;
             curPickPoint[0] = curPickPoint[1] = curPickPoint[2] = 0.f;
+            curPickDist = 0.f;
             if (len > 0.f && local.vertexCount > 0) {
                 float vp[16];
                 lookAtVP(o, d, 0.05f, 0.0f, len, vp);
@@ -751,6 +833,7 @@ void VRAsyncRenderer::run()
                         // ortho with zn=0, zf=len: view-space distance = len * depth
                         const float dist = len * depth;
                         curPickId = rid;
+                        curPickDist = dist;
                         curPickPoint[0] = o[0] + d[0] / dl * dist;
                         curPickPoint[1] = o[1] + d[1] / dl * dist;
                         curPickPoint[2] = o[2] + d[2] / dl * dist;
@@ -765,6 +848,7 @@ void VRAsyncRenderer::run()
             // the id pass clears with (0,0,0,0) and unbinds the program; restore both
             gl.glClearColor(0.0f, 0.0f, 0.8f, 1.0f);
             gl.glUseProgram(prog);
+            gl.glUniform1ui(uHighlightId, curPickId);
         }
 
         if (frameNo % 40 == 0) {
@@ -810,11 +894,13 @@ void VRAsyncRenderer::run()
                     if (len <= 0.f) {
                         continue;
                     }
+                    // the pick ray is clipped at the intersection point
+                    const float rlen = (h == 1 && curPickId != 0) ? curPickDist : len;
                     // hand 0 cyan, hand 1 yellow; zero normal -> unlit in the shader
                     const float col[2][3] = {{0.2f, 0.7f, 1.0f}, {1.0f, 0.85f, 0.2f}};
                     float rv[2 * 9] = {
                         o[0], o[1], o[2], 0, 0, 0, col[h][0], col[h][1], col[h][2],
-                        o[0] + d[0] * len, o[1] + d[1] * len, o[2] + d[2] * len,
+                        o[0] + d[0] * rlen, o[1] + d[1] * rlen, o[2] + d[2] * rlen,
                         0, 0, 0, col[h][0], col[h][1], col[h][2]
                     };
                     const uint32_t rid[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
