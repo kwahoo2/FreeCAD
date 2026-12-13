@@ -209,6 +209,12 @@ private:
     GLuint rboColorMsaa{ 0 };
     GLuint rboDepthStencilMsaa{ 0 };
     GLuint mirrorTexture{ 0 };  // single-sample copy of the XR image for the preview widget
+    GLuint mirrorProg{ 0 };     // fullscreen-quad shader used by paintGL()
+    GLint mirrorLocTex{ -1 };
+    GLint mirrorLocEncode{ -1 };
+    bool mirrorShaderReady{ false };
+    bool windowFbChecked{ false };
+    bool windowFbSrgb{ false };  // default framebuffer color encoding of the preview widget
     int msaaSamples = 8;
     bool mirrorEnabled = true;
     class VRAsyncRenderer* asyncRenderer = nullptr;  // async-render PoC (VR_ASYNC_RENDER=1)

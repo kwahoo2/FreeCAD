@@ -588,6 +588,7 @@ void CoinXRWidget::renderXrFrame()
                 }
             }
 
+
             // copy the resolved image into the mirror texture for the preview widget
             if (mirrorEnabled) {
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo.id);
@@ -630,29 +631,113 @@ void CoinXRWidget::renderXrFrame()
 void CoinXRWidget::paintGL()
 {
     // The XR image is rendered offscreen by renderXrFrame(); here we only draw the mirror
-    // texture as a fullscreen quad. Legacy GL is fine: the widget uses a compatibility context.
+    // texture as a fullscreen quad. The mirror texture is sRGB-encoded like the swapchain
+    // the HMD receives; sampling it decodes to linear, so on a linear (non-sRGB) window
+    // framebuffer the shader re-encodes to sRGB to match the VR view (on an sRGB window
+    // GL_FRAMEBUFFER_SRGB does the encoding instead).
     glViewport(0, 0, width(), height());
-    glMatrixMode(GL_PROJECTION);
-    glLoadIdentity();
-    glOrtho(-1.0, 1.0, -1.0, 1.0, -1.0, 1.0);
-    glMatrixMode(GL_MODELVIEW);
-    glLoadIdentity();
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-    if (mirrorTexture != 0) {
-        glEnable(GL_TEXTURE_2D);
-        glBindTexture(GL_TEXTURE_2D, mirrorTexture);
-        glBegin(GL_QUADS);
-        glTexCoord2f(0.0f, 0.0f); glVertex2f(-1.0f, -1.0f);
-        glTexCoord2f(1.0f, 0.0f); glVertex2f(1.0f, -1.0f);
-        glTexCoord2f(1.0f, 1.0f); glVertex2f(1.0f, 1.0f);
-        glTexCoord2f(0.0f, 1.0f); glVertex2f(-1.0f, 1.0f);
-        glEnd();
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glDisable(GL_TEXTURE_2D);
+    if (mirrorTexture == 0)
+        return;
+
+    if (!windowFbChecked) {
+        windowFbChecked = true;
+        GLint enc = 0;
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                              GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING, &enc);
+        windowFbSrgb = (enc == GL_SRGB);
     }
+    if (!mirrorShaderReady) {
+        static const char* kVert = R"GLSL(#version 120
+attribute vec2 aPos;
+attribute vec2 aUv;
+varying vec2 vUv;
+void main() { vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }
+)GLSL";
+        static const char* kFrag = R"GLSL(#version 120
+uniform sampler2D uTex;
+uniform int uEncodeSrgb;
+varying vec2 vUv;
+vec3 srgbEncode(vec3 c) {
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(0.0031308, c));
+}
+void main() {
+    vec4 c = texture2D(uTex, vUv);
+    if (uEncodeSrgb == 1)
+        c.rgb = srgbEncode(clamp(c.rgb, 0.0, 1.0));
+    gl_FragColor = c;
+}
+)GLSL";
+        auto compile = [this](GLenum type, const char* src) {
+            GLuint s = glCreateShader(type);
+            glShaderSource(s, 1, &src, nullptr);
+            glCompileShader(s);
+            GLint ok = 0;
+            glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+            if (!ok) {
+                char log[512] = {};
+                glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+                qWarning("CoinXRWidget: mirror shader compile failed: %s", log);
+                glDeleteShader(s);
+                return 0u;
+            }
+            return s;
+        };
+        GLuint vs = compile(GL_VERTEX_SHADER, kVert);
+        GLuint fs = compile(GL_FRAGMENT_SHADER, kFrag);
+        if (vs && fs) {
+            mirrorProg = glCreateProgram();
+            glAttachShader(mirrorProg, vs);
+            glAttachShader(mirrorProg, fs);
+            glLinkProgram(mirrorProg);
+            GLint ok = 0;
+            glGetProgramiv(mirrorProg, GL_LINK_STATUS, &ok);
+            if (!ok) {
+                char log[512] = {};
+                glGetProgramInfoLog(mirrorProg, sizeof(log), nullptr, log);
+                qWarning("CoinXRWidget: mirror program link failed: %s", log);
+                glDeleteProgram(mirrorProg);
+                mirrorProg = 0;
+            }
+            else {
+                mirrorLocTex = glGetUniformLocation(mirrorProg, "uTex");
+                mirrorLocEncode = glGetUniformLocation(mirrorProg, "uEncodeSrgb");
+            }
+        }
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        mirrorShaderReady = true;
+    }
+    if (mirrorProg == 0)
+        return;
+
+    if (windowFbSrgb)
+        glEnable(GL_FRAMEBUFFER_SRGB);  // sRGB window: GL encodes linear fragments on write
+    else
+        glDisable(GL_FRAMEBUFFER_SRGB);
+    glUseProgram(mirrorProg);
+    glUniform1i(mirrorLocTex, 0);
+    glUniform1i(mirrorLocEncode, windowFbSrgb ? 0 : 1);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, mirrorTexture);
+    static const float pos[8] = {-1.f, -1.f,  1.f, -1.f,  1.f, 1.f,  -1.f, 1.f};
+    static const float uv[8]  = { 0.f,  0.f,  1.f,  0.f,  1.f, 1.f,   0.f, 1.f};
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, pos);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, uv);
+    glDrawArrays(GL_QUADS, 0, 4);
+    glDisableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glUseProgram(0);
+    if (windowFbSrgb)
+        glDisable(GL_FRAMEBUFFER_SRGB);
 }
 
 void CoinXRWidget::makeXrCurrent()
