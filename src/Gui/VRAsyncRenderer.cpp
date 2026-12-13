@@ -602,6 +602,7 @@ void VRAsyncRenderer::run()
     gl.glReadBuffer(GL_COLOR_ATTACHMENT0);
     qWarning("VRAsyncRenderer: id fbo status=%x err=%x", gl.glCheckFramebufferStatus(GL_FRAMEBUFFER), gl.glGetError());
 
+
     GLuint vboAttrs = 0, vboIds = 0, vao = 0, fbo = 0, rboDepthLocal = 0;
     GLuint vboLineAttrs = 0, vboLineIds = 0, vaoLines = 0;
     GLuint vboRayAttrs = 0, vboRayIds = 0, vaoRay = 0;
@@ -855,51 +856,127 @@ void VRAsyncRenderer::run()
             curPickPoint[0] = curPickPoint[1] = curPickPoint[2] = 0.f;
             curPickNormal[0] = curPickNormal[1] = curPickNormal[2] = 0.f;
             curPickDist = 0.f;
-            if (len > 0.f && local.vertexCount > 0) {
+            // line-vs-face priority eps along the ray, and lateral pick tolerance,
+            // both in meters (scene units)
+            constexpr float kLinePickEpsMeters = 10.f / 1000.f;  // eps = 10 mm along the ray
+            constexpr float kLinePickTolMeters = 10.f / 1000.f;  // lateral tolerance = 10 mm
+            const float dl = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (len > 0.f && dl > 1e-6f && local.vertexCount > 0) {
+                const float inv = 1.f / dl;
+                const float dn[3] = {d[0] * inv, d[1] * inv, d[2] * inv};
                 float vp[16];
-                lookAtVP(o, d, 0.05f, 0.0f, len, vp);
-                gl.glBindFramebuffer(GL_FRAMEBUFFER, idFbo);
-                gl.glViewport(0, 0, idSize, idSize);
+                lookAtVP(o, dn, 0.05f, 0.0f, len, vp);
                 gl.glDisable(GL_SCISSOR_TEST);
-                gl.glClearColor(0.f, 0.f, 0.f, 0.f);
-                gl.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                gl.glEnable(GL_DEPTH_TEST);
                 gl.glUseProgram(idProg);
                 gl.glUniformMatrix4fv(idUViewProj, 1, GL_FALSE, vp);
                 gl.glUniformMatrix4fv(idUWorld, 1, GL_FALSE, wm);
-                gl.glEnable(GL_DEPTH_TEST);
+                // face pass: triangles into the id buffer, center pixel = the ray
+                GLuint faceId = 0;
+                float faceDepth = 1.f;
+                gl.glBindFramebuffer(GL_FRAMEBUFFER, idFbo);
+                gl.glViewport(0, 0, idSize, idSize);
+                gl.glClearColor(0.f, 0.f, 0.f, 0.f);
+                gl.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
                 gl.glBindVertexArray(vao);
                 gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(local.vertexCount));
                 gl.glBindVertexArray(0);
-                if (local.lineVertexCount > 0) {
-                    gl.glBindVertexArray(vaoLines);
-                    gl.glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(local.lineVertexCount));
-                    gl.glBindVertexArray(0);
-                }
-                GLuint rid = 0;
-                float depth = 1.f;
-                gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, &rid);
-                gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+                gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, &faceId);
+                gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &faceDepth);
                 gl.glUseProgram(0);
                 gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-                if (rid != 0 && depth < 1.f) {
-                    const float dl = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-                    if (dl > 1e-6f) {
-                        // ortho with zn=0, zf=len: view-space distance = len * depth
-                        const float dist = len * depth;
-                        curPickId = rid;
-                        curPickDist = dist;
+                // ortho with zn=0, zf=len: view-space distance = len * depth
+                const float faceDist = len * faceDepth;
+                // line pick on the CPU: exact ray-to-segment distance over the extracted
+                // line segments (world-transformed by uWorld), lateral tolerance in meters
+                GLuint lineId = 0;
+                float lineDist = 1e30f;
+                float linePoint[3] = {};  // closest point on the winning segment (stage space)
+                if (local.lineVertexCount > 0) {
+                    for (size_t k = 0; k + 1 < local.lineVertexCount; k += 2) {
+                        const float* A = &local.lineVerts[k * 9];
+                        const float* B = &local.lineVerts[(k + 1) * 9];
+                        // scene-space segment endpoints transformed by uWorld into stage space
+                        float ax = wm[0]*A[0] + wm[4]*A[1] + wm[8]*A[2] + wm[12];
+                        float ay = wm[1]*A[0] + wm[5]*A[1] + wm[9]*A[2] + wm[13];
+                        float az = wm[2]*A[0] + wm[6]*A[1] + wm[10]*A[2] + wm[14];
+                        float bx = wm[0]*B[0] + wm[4]*B[1] + wm[8]*B[2] + wm[12];
+                        float by = wm[1]*B[0] + wm[5]*B[1] + wm[9]*B[2] + wm[13];
+                        float bz = wm[2]*B[0] + wm[6]*B[1] + wm[10]*B[2] + wm[14];
+                        const float ux = bx - ax, uy = by - ay, uz = bz - az;
+                        const float wx = o[0] - ax, wy = o[1] - ay, wz = o[2] - az;
+                        const float b = dn[0]*ux + dn[1]*uy + dn[2]*uz;
+                        const float c = ux*ux + uy*uy + uz*uz;
+                        const float dd = dn[0]*wx + dn[1]*wy + dn[2]*wz;
+                        const float e = ux*wx + uy*wy + uz*wz;
+                        const float den = c - b * b;  // a = |d|^2 = 1
+                        float s = den > 1e-9f ? (e - b * dd) / den : 0.f;
+                        s = s < 0.f ? 0.f : (s > 1.f ? 1.f : s);
+                        float t = b * s - dd;
+                        if (t < 0.f) {
+                            continue;  // behind the controller
+                        }
+                        const float px = o[0] + t * dn[0] - (ax + s * ux);
+                        const float py = o[1] + t * dn[1] - (ay + s * uy);
+                        const float pz = o[2] + t * dn[2] - (az + s * uz);
+                        const float dist = sqrtf(px*px + py*py + pz*pz);
+                        if (dist <= kLinePickTolMeters && t < lineDist) {
+                            lineDist = t;
+                            lineId = local.lineIds[k];
+                            linePoint[0] = ax + s * ux;
+                            linePoint[1] = ay + s * uy;
+                            linePoint[2] = az + s * uz;
+                        }
+                    }
+                }
+                GLuint rid = 0;
+                float dist = 0.f;
+                bool lineWon = false;
+                // depth eps scales with the obliquity of the ray to the face: a lateral
+                // miss of tol corresponds to a larger depth difference on grazing rays
+                float depthEps = kLinePickEpsMeters;
+                if (faceId != 0) {
+                    auto fit = idNormalsLocal.find(faceId);
+                    if (fit != idNormalsLocal.end()) {
+                        const float* n = fit->second.data();
+                        const float nx = wm[0]*n[0] + wm[4]*n[1] + wm[8]*n[2];
+                        const float ny = wm[1]*n[0] + wm[5]*n[1] + wm[9]*n[2];
+                        const float nz = wm[2]*n[0] + wm[6]*n[1] + wm[10]*n[2];
+                        const float cosA = fabsf(dn[0]*nx + dn[1]*ny + dn[2]*nz);
+                        depthEps = kLinePickTolMeters / (cosA > 0.15f ? cosA : 0.15f);
+                    }
+                }
+                if (lineId != 0 && (faceId == 0 || lineDist <= faceDist + depthEps)) {
+                    rid = lineId;   // line has priority
+                    dist = lineDist;
+                    lineWon = true;
+                }
+                else if (faceId != 0 && faceDepth < 1.f) {
+                    rid = faceId;
+                    dist = faceDist;
+                }
+                if (rid != 0) {
+                    curPickId = rid;
+                    curPickDist = dist;
+                    if (lineWon) {
+                        // the marker and the ray end stay on the line itself
+                        curPickPoint[0] = linePoint[0];
+                        curPickPoint[1] = linePoint[1];
+                        curPickPoint[2] = linePoint[2];
+                    }
+                    else {
                         curPickPoint[0] = o[0] + d[0] / dl * dist;
                         curPickPoint[1] = o[1] + d[1] / dl * dist;
                         curPickPoint[2] = o[2] + d[2] / dl * dist;
-                        // face normal of the picked group (scene space), rotated by the
-                        // current world transform into stage space
-                        auto nit = idNormalsLocal.find(rid);
-                        if (nit != idNormalsLocal.end()) {
-                            const float* n = nit->second.data();
-                            curPickNormal[0] = wm[0] * n[0] + wm[4] * n[1] + wm[8] * n[2];
-                            curPickNormal[1] = wm[1] * n[0] + wm[5] * n[1] + wm[9] * n[2];
-                            curPickNormal[2] = wm[2] * n[0] + wm[6] * n[1] + wm[10] * n[2];
-                        }
+                    }
+                    // face normal of the picked group (scene space), rotated by the
+                    // current world transform into stage space
+                    auto nit = idNormalsLocal.find(rid);
+                    if (nit != idNormalsLocal.end()) {
+                        const float* n = nit->second.data();
+                        curPickNormal[0] = wm[0] * n[0] + wm[4] * n[1] + wm[8] * n[2];
+                        curPickNormal[1] = wm[1] * n[0] + wm[5] * n[1] + wm[9] * n[2];
+                        curPickNormal[2] = wm[2] * n[0] + wm[6] * n[1] + wm[10] * n[2];
                     }
                 }
             }
@@ -957,13 +1034,24 @@ void VRAsyncRenderer::run()
                     if (len <= 0.f || !visible) {
                         continue;
                     }
-                    // the pick ray is clipped at the intersection point
-                    const float rlen = (h == 1 && curPickId != 0) ? curPickDist : len;
+                    // the pick ray is clipped at the intersection point; on a line hit
+                    // it ends on the line itself (visually the ray deflects onto it)
+                    float ex, ey, ez;
+                    if (h == 1 && curPickId != 0) {
+                        ex = curPickPoint[0];
+                        ey = curPickPoint[1];
+                        ez = curPickPoint[2];
+                    }
+                    else {
+                        ex = o[0] + d[0] * len;
+                        ey = o[1] + d[1] * len;
+                        ez = o[2] + d[2] * len;
+                    }
                     // hand 0 cyan, hand 1 yellow; zero normal -> unlit in the shader
                     const float col[2][3] = {{0.2f, 0.7f, 1.0f}, {1.0f, 0.85f, 0.2f}};
                     float rv[2 * 9] = {
                         o[0], o[1], o[2], 0, 0, 0, col[h][0], col[h][1], col[h][2],
-                        o[0] + d[0] * rlen, o[1] + d[1] * rlen, o[2] + d[2] * rlen,
+                        ex, ey, ez,
                         0, 0, 0, col[h][0], col[h][1], col[h][2]
                     };
                     const uint32_t rid[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
