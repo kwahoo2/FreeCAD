@@ -129,6 +129,8 @@
 #include <Inventor/nodes/SoMatrixTransform.h>
 #include <Inventor/actions/SoRayPickAction.h>
 #include <Inventor/actions/SoCallbackAction.h>
+#include <Inventor/details/SoFaceDetail.h>
+#include <Inventor/details/SoLineDetail.h>
 #include <Inventor/SoPath.h>
 #include <Inventor/actions/SoGLRenderAction.h>
 #include <Inventor/SoPickedPoint.h>
@@ -308,14 +310,16 @@ public:
     // casts a ray through the world scene (wSep, which includes worldTransform) and
     // returns true with hitPoint set to the closest intersection, in world space.
     bool vrRayPick(const SbVec3f& origin, const SbVec3f& direction, SbVec3f& hitPoint,
-                   SbVec3f& hitNormal);
+                   SbVec3f& hitNormal, std::string* label = nullptr,
+                   long long* part = nullptr, bool* isLine = nullptr);
     // async-render PoC: run SoCallbackAction over the world scene and return
     // {triangles, lines, points, uniqueObjects} to validate geometry extraction
     std::vector<long> vrTriStats();
     // async-render PoC: latest GPU-side pick (orthographic camera on the right-hand
     // ray); returns true with id + hit point in stage space when the ray hit something;
-    // label receives the picked path's node names (like SoRayPickAction's picked path)
-    bool vrGpuPick(uint32_t& id, SbVec3f& point, std::string& label);
+    // label receives the picked object label, part/isLine the face/line index
+    bool vrGpuPick(uint32_t& id, SbVec3f& point, SbVec3f& normal, std::string& label,
+                   long long* part = nullptr, bool* isLine = nullptr);
     // GUI root separator (VR menus, ray visuals, labels) to be filled from Python
     // (Mod/VR) and exposed as Gui.VR.guiRoot(); nullptr when VR is off.
     SoSeparator* vrGuiRoot() { return xrSessionStarted ? conMenuSep : nullptr; }

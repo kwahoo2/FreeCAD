@@ -214,6 +214,7 @@ _gui_root = None
 _environ = None
 _pick_root = None
 _prev_trig = 0.0       # previous analog trigger value of the secondary hand
+_prev_pick_id = 0      # last GPU-picked primitive-group id reported to the console
 
 
 def attach_edit_menu(edit_menu):
@@ -493,7 +494,7 @@ def _interact_working_plane(trig, just_released=False):
 
 
 def _tick():
-    global _prev_trig
+    global _prev_trig, _prev_pick_id
     if not Gui.VR.isActive():
         return
     state = Gui.VR.controllerState(SECONDARY_HAND)
@@ -503,6 +504,25 @@ def _tick():
     just_pressed = _prev_trig < 0.5 <= trig
     just_released = _prev_trig >= 0.5 > trig
     _prev_trig = trig
+
+    # report the GPU-picked object while the trigger is held (async renderer only);
+    # printed only when the picked id changes, to avoid spamming every tick
+    if trig >= 0.5 and hasattr(Gui.VR, "gpuPick"):
+        r = Gui.VR.gpuPick()
+        pid = r.get("id") if r else 0
+        if pid != _prev_pick_id:
+            _prev_pick_id = pid
+            if r:
+                msg = "VR gpuPick: id=%s object=%s part=%s kind=%s point=%s normal=%s\n" % (
+                    r.get("id"), r.get("object"), r.get("part"), r.get("kind"),
+                    tuple(round(v, 3) for v in r["point"]),
+                    tuple(round(v, 3) for v in r.get("normal", (0, 0, 0))))
+            else:
+                msg = "VR gpuPick: no hit\n"
+            App.Console.PrintMessage(msg)
+            print(msg, end="", flush=True)
+    else:
+        _prev_pick_id = 0
 
     # keep the status label glued to the secondary controller
     pose = controller_scene_pose(SECONDARY_HAND)
@@ -541,7 +561,7 @@ def _tick():
 
 
 def _start():
-    global _ray, _geo_prev, _status_label, _tick_timer, _started, _gui_root, _prev_trig, _pick_root
+    global _ray, _geo_prev, _status_label, _tick_timer, _started, _gui_root, _prev_trig, _pick_root, _prev_pick_id
     if _started:
         return
     root = Gui.VR.guiRoot()
@@ -550,6 +570,7 @@ def _start():
     _gui_root = root
     _started = True
     _prev_trig = 0.0
+    _prev_pick_id = 0
 
     _ray = pickingRay()
     root.addChild(_ray.get_scenegraph())

@@ -41,6 +41,9 @@
 #include "Base/Exception.h"
 #include "Base/Parameter.h"
 #include "App/Application.h"
+#include "App/Document.h"
+#include "Application.h"
+#include "ViewProvider.h"
 
 // VR preferences (User parameter:BaseApp/Preferences/Mod/VR), edited on the
 // "VR" tab of Edit -> Preferences
@@ -64,6 +67,10 @@ void for_each_side_index(F&& f)
     f(uint32_t {1});
 }
 }  // namespace
+
+// resolve the document object whose view-provider root node appears in the picked
+// path -- the same object SoRayPickAction-based code reports via the picked path
+static std::string objectLabelForPath(SoPath* path);
 
 #if BUILD_OPENXR
 
@@ -326,6 +333,10 @@ void CoinXRWidget::createXrFramebuffers()
 
         asyncRenderer = new VRAsyncRenderer();
         asyncRenderer->setShareContext(xrContext);
+        // resolve picked primitive groups to the document object label at extraction
+        // time (the picked path is only valid during traversal, so it is not stored)
+        asyncRenderer->setPathLabelResolver(
+            [](const SoPath* p) { return objectLabelForPath(const_cast<SoPath*>(p)); });
         // extract the document scene WITHOUT the world transform: the world matrix
         // is applied per frame as a shader uniform, so locomotion moves the world,
         // not the baked geometry
@@ -1605,22 +1616,73 @@ void CoinXRWidget::vrSetGizmoVisible(bool visible)
     }
 }
 
-bool CoinXRWidget::vrGpuPick(uint32_t& id, SbVec3f& point, std::string& label)
+// resolve the document object whose view-provider root node appears in the picked
+// path -- the same object SoRayPickAction-based code reports via the picked path
+static std::string objectLabelForPath(SoPath* path)
+{
+    if (!path) {
+        return {};
+    }
+    App::Document* doc = App::GetApplication().getActiveDocument();
+    if (!doc) {
+        return {};
+    }
+    for (App::DocumentObject* obj : doc->getObjects()) {
+        Gui::ViewProvider* vp = Gui::Application::Instance->getViewProvider(obj);
+        if (!vp) {
+            continue;
+        }
+        const SoSeparator* root = vp->getRoot();
+        for (int i = 0; i < path->getLength(); i++) {
+            if (path->getNode(i) == root) {
+                const std::string label = obj->Label.getValue();
+                return !label.empty() ? label : obj->getNameInDocument();
+            }
+        }
+    }
+    return {};
+}
+
+// node names along a picked path, same style as VRAsyncRenderer::pathInfoForId
+static std::string pathNodeNames(const SoPath* p)
+{
+    std::string info;
+    if (!p) {
+        return info;
+    }
+    for (int i = 0; i < p->getLength(); i++) {
+        const SbName name = p->getNode(i)->getName();
+        if (name.getLength() > 0) {
+            if (!info.empty()) {
+                info += " / ";
+            }
+            info += name.getString();
+        }
+    }
+    return info;
+}
+bool CoinXRWidget::vrGpuPick(uint32_t& id, SbVec3f& point, SbVec3f& normal, std::string& label,
+                             long long* part, bool* isLine)
 {
     if (!asyncRenderer) {
         return false;
     }
-    float p[3];
-    if (!asyncRenderer->getLastPick(&id, p)) {
+    float p[3], n[3];
+    if (!asyncRenderer->getLastPick(&id, p, n)) {
         return false;
     }
     point = SbVec3f(p[0], p[1], p[2]);
-    label = asyncRenderer->pathInfoForId(id);
+    normal = SbVec3f(n[0], n[1], n[2]);
+    label = asyncRenderer->labelForId(id);
+    if (part) {
+        *part = asyncRenderer->partForId(id, isLine);
+    }
     return true;
 }
 
 bool CoinXRWidget::vrRayPick(const SbVec3f& origin, const SbVec3f& direction, SbVec3f& hitPoint,
-                             SbVec3f& hitNormal)
+                             SbVec3f& hitNormal, std::string* label,
+                             long long* part, bool* isLine)
 {
     // Pure scene query used by the Python-side interaction logic (Mod/VR), e.g. teleport
     // picking or working-plane placement. The ray is given in scene (document) space --
@@ -1636,6 +1698,29 @@ bool CoinXRWidget::vrRayPick(const SbVec3f& origin, const SbVec3f& direction, Sb
     }
     hitPoint = pickedPoint->getPoint();
     hitNormal = pickedPoint->getNormal();
+    if (label) {
+        std::string lbl = objectLabelForPath(pickedPoint->getPath());
+        if (lbl.empty()) {
+            lbl = pathNodeNames(pickedPoint->getPath());
+        }
+        *label = lbl;
+    }
+    if (part) {
+        *part = -1;
+        if (isLine) {
+            *isLine = false;
+        }
+        const SoDetail* d = pickedPoint->getDetail();
+        if (d && d->isOfType(SoFaceDetail::getClassTypeId())) {
+            *part = static_cast<const SoFaceDetail*>(d)->getPartIndex();
+        }
+        else if (d && d->isOfType(SoLineDetail::getClassTypeId())) {
+            *part = static_cast<const SoLineDetail*>(d)->getPartIndex();
+            if (isLine) {
+                *isLine = true;
+            }
+        }
+    }
     return true;
 }
 

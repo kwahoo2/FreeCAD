@@ -35,10 +35,12 @@ uniform mat4 uWorld;
 out vec3 vN;
 out vec3 vC;
 flat out uint vId;
+out vec3 vNW;
 void main() {
     vN = aNormal;
     vC = aColor;
     vId = aId;
+    vNW = mat3(uWorld) * aNormal;
     gl_Position = uViewProj * uWorld * vec4(aPos, 1.0);
 }
 )GLSL";
@@ -67,12 +69,16 @@ void main() {
 }
 )GLSL";
 
-// id pass: write the flat object id into an integer attachment (GPU picking)
+// id pass: write the flat object id into an integer attachment and the world-space
+// normal into a float attachment (GPU picking)
 const char* kIdFragShader = R"GLSL(#version 330 core
 flat in uint vId;
+in vec3 vNW;
 layout(location = 0) out uint fId;
+layout(location = 1) out vec3 fNormal;
 void main() {
     fId = vId;
+    fNormal = vNW;
 }
 )GLSL";
 
@@ -266,13 +272,6 @@ VRAsyncRenderer::VRAsyncRenderer() = default;
 VRAsyncRenderer::~VRAsyncRenderer()
 {
     stop();
-    std::lock_guard<std::mutex> idLock(idMutex);
-    for (auto& kv : idPaths) {
-        if (kv.second) {
-            kv.second->unref();
-        }
-    }
-    idPaths.clear();
 }
 
 void VRAsyncRenderer::setShareContext(QOpenGLContext* ctx)
@@ -337,7 +336,7 @@ long VRAsyncRenderer::currentLineVertexCount()
     return currentLineVerts;
 }
 
-uint32_t VRAsyncRenderer::primitiveId(const SoPath* path, long long part)
+uint32_t VRAsyncRenderer::primitiveId(const SoPath* path, long long part, bool isLine)
 {
     const SoNode* node = (path && path->getLength() > 0) ? path->getTail() : nullptr;
     std::lock_guard<std::mutex> idLock(idMutex);
@@ -349,31 +348,34 @@ uint32_t VRAsyncRenderer::primitiveId(const SoPath* path, long long part)
     const uint32_t id = static_cast<uint32_t>(totalIds + 1);
     totalIds++;
     sub.emplace(part, id);
-    if (path) {
-        idPaths.emplace(id, new SoPath(*path));
+    idPartInfo.emplace(id, std::make_pair(part, isLine));
+    if (path && labelResolver) {
+        idLabels.emplace(id, labelResolver(path));
     }
     return id;
 }
 
-std::string VRAsyncRenderer::pathInfoForId(uint32_t id)
+std::string VRAsyncRenderer::labelForId(uint32_t id)
 {
     std::lock_guard<std::mutex> idLock(idMutex);
-    auto it = idPaths.find(id);
-    if (it == idPaths.end() || !it->second) {
-        return {};
-    }
-    const SoPath* p = it->second;
-    std::string info;
-    for (int i = 0; i < p->getLength(); i++) {
-        const SbName name = p->getNode(i)->getName();
-        if (name.getLength() > 0) {
-            if (!info.empty()) {
-                info += " / ";
-            }
-            info += name.getString();
+    auto it = idLabels.find(id);
+    return it != idLabels.end() ? it->second : std::string();
+}
+
+long long VRAsyncRenderer::partForId(uint32_t id, bool* isLine)
+{
+    std::lock_guard<std::mutex> idLock(idMutex);
+    auto it = idPartInfo.find(id);
+    if (it == idPartInfo.end()) {
+        if (isLine) {
+            *isLine = false;
         }
+        return -1;
     }
-    return info;
+    if (isLine) {
+        *isLine = it->second.second;
+    }
+    return it->second.first;
 }
 
 void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
@@ -417,7 +419,7 @@ void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
             const SoPath* curPath = a->getCurPath();
             const SoNode* owner = curPath ? curPath->getTail() : nullptr;
             const size_t t = c->triCounter[owner]++;
-            const uint32_t id = self->primitiveId(curPath, facePartOf(owner, t));
+            const uint32_t id = self->primitiveId(curPath, facePartOf(owner, t), false);
             for (int i = 0; i < 3; i++) {
                 batch.ids.push_back(id);
             }
@@ -444,7 +446,7 @@ void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
         const SoPath* curPath = a->getCurPath();
         const SoNode* owner = curPath ? curPath->getTail() : nullptr;
         const size_t s = c->segCounter[owner]++;
-        const uint32_t id = self->primitiveId(curPath, linePartOf(owner, s));
+        const uint32_t id = self->primitiveId(curPath, linePartOf(owner, s), true);
         for (int i = 0; i < 2; i++) {
             batch.lineIds.push_back(id);
         }
@@ -509,7 +511,7 @@ void VRAsyncRenderer::setControllerPose(int hand, const float m[16])
     memcpy(ctrlPose[hand], m, sizeof(float) * 16);
 }
 
-bool VRAsyncRenderer::getLastPick(uint32_t* id, float point[3])
+bool VRAsyncRenderer::getLastPick(uint32_t* id, float point[3], float normal[3])
 {
     std::lock_guard<std::mutex> lock(batchMutex);
     if (lastPickId == 0) {
@@ -517,6 +519,9 @@ bool VRAsyncRenderer::getLastPick(uint32_t* id, float point[3])
     }
     *id = lastPickId;
     memcpy(point, lastPickPoint, sizeof(float) * 3);
+    if (normal) {
+        memcpy(normal, lastPickNormal, sizeof(float) * 3);
+    }
     return true;
 }
 
@@ -576,12 +581,17 @@ void VRAsyncRenderer::run()
     const GLint idUViewProj = gl.glGetUniformLocation(idProg, "uViewProj");
     const GLint idUWorld = gl.glGetUniformLocation(idProg, "uWorld");
 
-    // id buffer: 256x256 R32UI color + depth, rendered with the ortho pick camera
+    // id buffer: 256x256 R32UI id + RGB32F normal + depth, rendered with the ortho pick camera
     const int idSize = 256;
-    GLuint idTex = 0, idFbo = 0, idDepth = 0;
+    GLuint idTex = 0, idTexN = 0, idFbo = 0, idDepth = 0;
     gl.glGenTextures(1, &idTex);
     gl.glBindTexture(GL_TEXTURE_2D, idTex);
     gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_R32UI, idSize, idSize, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, nullptr);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl.glGenTextures(1, &idTexN);
+    gl.glBindTexture(GL_TEXTURE_2D, idTexN);
+    gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, idSize, idSize, 0, GL_RGB, GL_FLOAT, nullptr);
     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     gl.glGenRenderbuffers(1, &idDepth);
@@ -590,8 +600,10 @@ void VRAsyncRenderer::run()
     gl.glGenFramebuffers(1, &idFbo);
     gl.glBindFramebuffer(GL_FRAMEBUFFER, idFbo);
     gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, idTex, 0);
+    gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, idTexN, 0);
     gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, idDepth);
-    gl.glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    const GLenum idDrawBufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    gl.glDrawBuffers(2, idDrawBufs);
     gl.glReadBuffer(GL_COLOR_ATTACHMENT0);
     qWarning("VRAsyncRenderer: id fbo status=%x err=%x", gl.glCheckFramebufferStatus(GL_FRAMEBUFFER), gl.glGetError());
 
@@ -747,6 +759,7 @@ void VRAsyncRenderer::run()
     bool ctrlGpuUploaded = false;
     uint32_t curPickId = 0;
     float curPickPoint[3] = {};
+    float curPickNormal[3] = {};
     float curPickDist = 0.f;
     long frameNo = 0;
     for (;;) {
@@ -843,6 +856,7 @@ void VRAsyncRenderer::run()
             }
             curPickId = 0;
             curPickPoint[0] = curPickPoint[1] = curPickPoint[2] = 0.f;
+            curPickNormal[0] = curPickNormal[1] = curPickNormal[2] = 0.f;
             curPickDist = 0.f;
             if (len > 0.f && local.vertexCount > 0) {
                 float vp[16];
@@ -866,7 +880,12 @@ void VRAsyncRenderer::run()
                 }
                 GLuint rid = 0;
                 float depth = 1.f;
+                float nrm[3] = {0.f, 0.f, 0.f};
+                gl.glReadBuffer(GL_COLOR_ATTACHMENT0);
                 gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, &rid);
+                gl.glReadBuffer(GL_COLOR_ATTACHMENT1);
+                gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_RGB, GL_FLOAT, nrm);
+                gl.glReadBuffer(GL_DEPTH_ATTACHMENT);
                 gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
                 gl.glUseProgram(0);
                 gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -880,6 +899,9 @@ void VRAsyncRenderer::run()
                         curPickPoint[0] = o[0] + d[0] / dl * dist;
                         curPickPoint[1] = o[1] + d[1] / dl * dist;
                         curPickPoint[2] = o[2] + d[2] / dl * dist;
+                        curPickNormal[0] = nrm[0];
+                        curPickNormal[1] = nrm[1];
+                        curPickNormal[2] = nrm[2];
                     }
                 }
             }
@@ -887,6 +909,7 @@ void VRAsyncRenderer::run()
                 std::lock_guard<std::mutex> lock(batchMutex);
                 lastPickId = curPickId;
                 memcpy(lastPickPoint, curPickPoint, sizeof(curPickPoint));
+                memcpy(lastPickNormal, curPickNormal, sizeof(curPickNormal));
             }
             // the id pass clears with (0,0,0,0) and unbinds the program; restore both
             gl.glClearColor(0.0f, 0.0f, 0.8f, 1.0f);
@@ -1038,6 +1061,7 @@ void VRAsyncRenderer::run()
     gl.glDeleteFramebuffers(1, &idFbo);
     gl.glDeleteRenderbuffers(1, &idDepth);
     gl.glDeleteTextures(1, &idTex);
+    gl.glDeleteTextures(1, &idTexN);
     gl.glDeleteProgram(idProg);
     gl.glDeleteProgram(prog);
     ctx.doneCurrent();

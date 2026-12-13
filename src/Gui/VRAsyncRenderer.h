@@ -13,6 +13,7 @@
 #include <QSemaphore>
 #include <Inventor/SbViewportRegion.h>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -43,12 +44,18 @@ public:
     bool loadControllerModel(const char* path);
     void setControllerPose(int hand, const float m[16]);
     // latest GPU-side pick: an orthographic camera attached to the right-hand ray
-    // renders object ids into an id buffer; the center pixel gives id + depth.
-    // Returns false when the ray hit nothing. Point is in stage space.
-    bool getLastPick(uint32_t* id, float point[3]);
-    // names of the scene-graph nodes on the picked primitive's path (for reporting
-    // the picked object, like SoRayPickAction's picked path)
-    std::string pathInfoForId(uint32_t id);
+    // renders object ids into an id buffer; the center pixel gives id + depth + normal.
+    // Returns false when the ray hit nothing. Point/normal are in stage space.
+    bool getLastPick(uint32_t* id, float point[3], float normal[3] = nullptr);
+    // resolves a picked path to a label (e.g. the document object name, the same
+    // object SoRayPickAction-based code reports via the picked path)
+    using PathLabelResolver = std::function<std::string(const SoPath*)>;
+    void setPathLabelResolver(PathLabelResolver r) { labelResolver = std::move(r); }
+    // label of a primitive-group id, computed at extraction time; empty if unknown
+    std::string labelForId(uint32_t id);
+    // face/line index of a primitive-group id (like SoFaceDetail/SoLineDetail
+    // partIndex); isLine tells whether the group came from a line shape
+    long long partForId(uint32_t id, bool* isLine = nullptr);
 
     // producer side (main thread): extract the scene and publish the batch
     void extractAndPublish();
@@ -69,7 +76,7 @@ private:
     struct Batch;
     // stable id for a primitive group (face/edge) of a scene node; part is the
     // face/line index derived from the shape's partIndex/coordIndex fields
-    uint32_t primitiveId(const SoPath* path, long long part);
+    uint32_t primitiveId(const SoPath* path, long long part, bool isLine);
     void extractBatch(SoNode* root, Batch& batch);
 
     struct Batch {
@@ -101,6 +108,7 @@ private:
     bool hasCtrlBatch = false;
     uint32_t lastPickId = 0;
     float lastPickPoint[3] = {};
+    float lastPickNormal[3] = {};
 
     std::mutex batchMutex;
     Batch pending;
@@ -112,7 +120,9 @@ private:
 
     std::mutex idMutex;
     std::unordered_map<const SoNode*, std::unordered_map<long long, uint32_t>> idRegistry;
-    std::unordered_map<uint32_t, SoPath*> idPaths;  // id -> scene path of the group
+    std::unordered_map<uint32_t, std::string> idLabels;  // id -> object label from the path
+    std::unordered_map<uint32_t, std::pair<long long, bool>> idPartInfo;  // id -> (part, isLine)
+    PathLabelResolver labelResolver;
     size_t totalIds = 0;
 
     QSemaphore go {0};

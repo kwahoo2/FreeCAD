@@ -225,9 +225,10 @@ void VRSessionPy::init_type()
         "async-render PoC: latest GPU-side pick result. The worker renders object\\n"
         "ids with an orthographic camera attached to the right-hand controller ray\\n"
         "and reads back the center pixel. Returns {'id': int, 'point': (x, y, z),\\n"
-        "'object': str} -- point in stage space, object = node names on the picked\\n"
-        "path (like SoRayPickAction's picked path). None when the ray hits nothing\\n"
-        "(or the async renderer is off).");
+        "'normal': (x, y, z), 'object': str, 'part': int, 'kind': 'face'|'line'} --\\n"
+        "same fields as rayPick() (point/normal in stage space here, scene space in\\n"
+        "rayPick), plus the internal group id. None when the ray hits nothing (or the\\n"
+        "async renderer is off).");
 
     add_varargs_method(
         "triStats",
@@ -244,12 +245,12 @@ void VRSessionPy::init_type()
         "rayPick(origin, direction) -> dict or None\\n"
         "--\\n"
         "\\n"
-        "Cast a ray through the 3D scene and return the closest hit as\\n"
-        "{'point': (x, y, z), 'normal': (x, y, z)}, or None if the ray hits nothing.\\n"
-        "origin and direction\\n"
-        "are (x, y, z) sequences in scene (document) space -- the same space as the\\n"
-        "controller gizmo poses. Used by the Mod/VR teleport logic; user scripts may\\n"
-        "use it for their own picking.");
+        "Cast a ray through the 3D scene (SoRayPickAction) and return the closest hit\\n"
+        "as {'point': (x, y, z), 'normal': (x, y, z), 'object': str}, or None if the\\n"
+        "ray hits nothing. origin and direction are (x, y, z) sequences in scene\\n"
+        "(document) space -- the same space as the controller gizmo poses; 'object'\\n"
+        "holds the picked path's node names. Used by the Mod/VR teleport logic; user\\n"
+        "scripts may use it for their own picking.");
 
     add_varargs_method(
         "simulateEvent",
@@ -726,12 +727,20 @@ Py::Object VRSessionPy::rayPick(const Py::Tuple& args)
     }
     direction.normalize();
     SbVec3f hit, normal;
-    if (!w->vrRayPick(origin, direction, hit, normal)) {
+    std::string label;
+    long long part = -1;
+    bool isLine = false;
+    if (!w->vrRayPick(origin, direction, hit, normal, &label, &part, &isLine)) {
         return Py::None();
     }
     Py::Dict dict;
     dict.setItem("point", vec3ToTuple(hit));
     dict.setItem("normal", vec3ToTuple(normal));
+    if (!label.empty()) {
+        dict.setItem("object", Py::String(label));
+    }
+    dict.setItem("part", Py::Long(part));
+    dict.setItem("kind", Py::String(isLine ? "line" : "face"));
     return dict;
 }
 
@@ -742,17 +751,22 @@ Py::Object VRSessionPy::gpuPick(const Py::Tuple& args)
         return Py::None();
     }
     uint32_t id = 0;
-    SbVec3f point;
+    SbVec3f point, normal;
     std::string label;
-    if (!w->vrGpuPick(id, point, label)) {
+    long long part = -1;
+    bool isLine = false;
+    if (!w->vrGpuPick(id, point, normal, label, &part, &isLine)) {
         return Py::None();
     }
     Py::Dict dict;
     dict.setItem("id", Py::Long(static_cast<long>(id)));
     dict.setItem("point", vec3ToTuple(point));
+    dict.setItem("normal", vec3ToTuple(normal));
     if (!label.empty()) {
         dict.setItem("object", Py::String(label));
     }
+    dict.setItem("part", Py::Long(part));
+    dict.setItem("kind", Py::String(isLine ? "line" : "face"));
     return dict;
 }
 
