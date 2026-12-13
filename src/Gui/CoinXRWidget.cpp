@@ -1035,6 +1035,29 @@ void CoinXRWidget::prepareControls()
     suggestedBindings.next = nullptr;
     //dispatch.xrStringToPath(instance, "/interaction_profiles/khr/simple_controller", interactionProfilePath.put());
 
+    // suggest a profile's bindings; if the runtime rejects the whole set (some
+    // paths of the profile unsupported, e.g. monado's simulated profiles), fall
+    // back to attaching bindings one by one and keep only the supported ones
+    auto suggestProfileBindings = [&](xr::Path profile, const xr::ActionSuggestedBinding* bindings, uint32_t count) {
+        suggestedBindings.interactionProfile = profile;
+        suggestedBindings.suggestedBindings = bindings;
+        suggestedBindings.countSuggestedBindings = count;
+        try {
+            instance.suggestInteractionProfileBindings(suggestedBindings);
+            return;
+        } catch (const std::exception&) {
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            suggestedBindings.suggestedBindings = &bindings[i];
+            suggestedBindings.countSuggestedBindings = 1;
+            try {
+                instance.suggestInteractionProfileBindings(suggestedBindings);
+            } catch (const std::exception&) {
+                // binding path not supported by this runtime for this profile
+            }
+        }
+    };
+
     {
         dispatch.xrStringToPath(instance, "/interaction_profiles/valve/index_controller", interactionProfilePath.put());
 
@@ -1072,16 +1095,7 @@ void CoinXRWidget::prepareControls()
             {menuButton,
                         systemClickPath[1]}
         };
-        suggestedBindings.suggestedBindings = bindings;
-        suggestedBindings.interactionProfile = interactionProfilePath;
-        suggestedBindings.countSuggestedBindings = sizeof(bindings) / sizeof(bindings[0]);
-        try {
-            instance.suggestInteractionProfileBindings(suggestedBindings);
-        } catch (const std::exception& e) {
-            // a runtime may not support every path of a profile (e.g. monado simulated);
-            // skip that profile instead of failing the whole session
-            Base::Console().warning("CoinXRWidget: skipping interaction profile bindings: {}\n", e.what());
-        }
+        suggestProfileBindings(interactionProfilePath, bindings, sizeof(bindings) / sizeof(bindings[0]));
     }
 
     {
@@ -1115,16 +1129,7 @@ void CoinXRWidget::prepareControls()
             {squeezeAction,
                         squeezeValuePath[1]}
         };
-        suggestedBindings.suggestedBindings = bindings;
-        suggestedBindings.interactionProfile = interactionProfilePath;
-        suggestedBindings.countSuggestedBindings = sizeof(bindings) / sizeof(bindings[0]);
-        try {
-            instance.suggestInteractionProfileBindings(suggestedBindings);
-        } catch (const std::exception& e) {
-            // a runtime may not support every path of a profile (e.g. monado simulated);
-            // skip that profile instead of failing the whole session
-            Base::Console().warning("CoinXRWidget: skipping interaction profile bindings: {}\n", e.what());
-        }
+        suggestProfileBindings(interactionProfilePath, bindings, sizeof(bindings) / sizeof(bindings[0]));
     }
 
     {
@@ -1156,16 +1161,7 @@ void CoinXRWidget::prepareControls()
             {menuButton,
                         menuClickPath[1]}
         };
-        suggestedBindings.suggestedBindings = bindings;
-        suggestedBindings.interactionProfile = interactionProfilePath;
-        suggestedBindings.countSuggestedBindings = sizeof(bindings) / sizeof(bindings[0]);
-        try {
-            instance.suggestInteractionProfileBindings(suggestedBindings);
-        } catch (const std::exception& e) {
-            // a runtime may not support every path of a profile (e.g. monado simulated);
-            // skip that profile instead of failing the whole session
-            Base::Console().warning("CoinXRWidget: skipping interaction profile bindings: {}\n", e.what());
-        }
+        suggestProfileBindings(interactionProfilePath, bindings, sizeof(bindings) / sizeof(bindings[0]));
     }
 
     {
@@ -1195,16 +1191,7 @@ void CoinXRWidget::prepareControls()
             {menuButton,
                         menuClickPath[0]}
         };
-        suggestedBindings.suggestedBindings = bindings;
-        suggestedBindings.interactionProfile = interactionProfilePath;
-        suggestedBindings.countSuggestedBindings = sizeof(bindings) / sizeof(bindings[0]);
-        try {
-            instance.suggestInteractionProfileBindings(suggestedBindings);
-        } catch (const std::exception& e) {
-            // a runtime may not support every path of a profile (e.g. monado simulated);
-            // skip that profile instead of failing the whole session
-            Base::Console().warning("CoinXRWidget: skipping interaction profile bindings: {}\n", e.what());
-        }
+        suggestProfileBindings(interactionProfilePath, bindings, sizeof(bindings) / sizeof(bindings[0]));
     }
 
     xr::ActionSpaceCreateInfo actionSpaceInfo {};
