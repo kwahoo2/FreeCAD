@@ -313,8 +313,9 @@ public:
     // {triangles, lines, points, uniqueObjects} to validate geometry extraction
     std::vector<long> vrTriStats();
     // async-render PoC: latest GPU-side pick (orthographic camera on the right-hand
-    // ray); returns true with id + hit point in stage space when the ray hit something
-    bool vrGpuPick(uint32_t& id, SbVec3f& point);
+    // ray); returns true with id + hit point in stage space when the ray hit something;
+    // label receives the picked path's node names (like SoRayPickAction's picked path)
+    bool vrGpuPick(uint32_t& id, SbVec3f& point, std::string& label);
     // GUI root separator (VR menus, ray visuals, labels) to be filled from Python
     // (Mod/VR) and exposed as Gui.VR.guiRoot(); nullptr when VR is off.
     SoSeparator* vrGuiRoot() { return xrSessionStarted ? conMenuSep : nullptr; }

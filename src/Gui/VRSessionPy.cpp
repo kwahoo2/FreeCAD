@@ -224,9 +224,10 @@ void VRSessionPy::init_type()
         "\\n"
         "async-render PoC: latest GPU-side pick result. The worker renders object\\n"
         "ids with an orthographic camera attached to the right-hand controller ray\\n"
-        "and reads back the center pixel. Returns {'id': int, 'point': (x, y, z)}\\n"
-        "with the point in stage space, or None when the ray hits nothing (or the\\n"
-        "async renderer is off).");
+        "and reads back the center pixel. Returns {'id': int, 'point': (x, y, z),\\n"
+        "'object': str} -- point in stage space, object = node names on the picked\\n"
+        "path (like SoRayPickAction's picked path). None when the ray hits nothing\\n"
+        "(or the async renderer is off).");
 
     add_varargs_method(
         "triStats",
@@ -742,12 +743,16 @@ Py::Object VRSessionPy::gpuPick(const Py::Tuple& args)
     }
     uint32_t id = 0;
     SbVec3f point;
-    if (!w->vrGpuPick(id, point)) {
+    std::string label;
+    if (!w->vrGpuPick(id, point, label)) {
         return Py::None();
     }
     Py::Dict dict;
     dict.setItem("id", Py::Long(static_cast<long>(id)));
     dict.setItem("point", vec3ToTuple(point));
+    if (!label.empty()) {
+        dict.setItem("object", Py::String(label));
+    }
     return dict;
 }
 

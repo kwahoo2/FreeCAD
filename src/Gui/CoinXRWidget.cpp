@@ -441,7 +441,9 @@ void CoinXRWidget::renderXrFrame()
                     asyncRenderer->setWorldMatrix(m);
                 }
                 // selection ray from the right controller only, in stage space (the
-                // worker draws it with identity world); direction = controller -Z
+                // worker draws it with identity world); direction = controller -Z.
+                // The ray is drawn only while the right trigger is held; the GPU pick
+                // always uses the full ray length.
                 {
                     const SbVec3f p = conTrans[1]->translation.getValue();
                     const SbRotation r = conRotat[1]->rotation.getValue();
@@ -450,6 +452,15 @@ void CoinXRWidget::renderXrFrame()
                     const float o[3] = {p[0], p[1], p[2]};
                     const float dv[3] = {d[0], d[1], d[2]};
                     asyncRenderer->setRay(1, o, dv, 10.0f);
+                    float trigger = 0.f;
+                    {
+                        std::lock_guard<std::mutex> lock(vrMutex);
+                        const auto it = vrSnapshot.controllers[1].analogActions.find("trigger");
+                        if (it != vrSnapshot.controllers[1].analogActions.end()) {
+                            trigger = it->second;
+                        }
+                    }
+                    asyncRenderer->setRayVisible(1, trigger >= 0.5f);
                 }
                 // controller poses in stage space, column-major (transpose of the
                 // Coin row-vector matrix built from rotation + translation)
@@ -1593,7 +1604,7 @@ void CoinXRWidget::vrSetGizmoVisible(bool visible)
     }
 }
 
-bool CoinXRWidget::vrGpuPick(uint32_t& id, SbVec3f& point)
+bool CoinXRWidget::vrGpuPick(uint32_t& id, SbVec3f& point, std::string& label)
 {
     if (!asyncRenderer) {
         return false;
@@ -1603,6 +1614,7 @@ bool CoinXRWidget::vrGpuPick(uint32_t& id, SbVec3f& point)
         return false;
     }
     point = SbVec3f(p[0], p[1], p[2]);
+    label = asyncRenderer->pathInfoForId(id);
     return true;
 }
 

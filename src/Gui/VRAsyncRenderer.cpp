@@ -266,6 +266,13 @@ VRAsyncRenderer::VRAsyncRenderer() = default;
 VRAsyncRenderer::~VRAsyncRenderer()
 {
     stop();
+    std::lock_guard<std::mutex> idLock(idMutex);
+    for (auto& kv : idPaths) {
+        if (kv.second) {
+            kv.second->unref();
+        }
+    }
+    idPaths.clear();
 }
 
 void VRAsyncRenderer::setShareContext(QOpenGLContext* ctx)
@@ -309,6 +316,15 @@ void VRAsyncRenderer::setRay(int hand, const float origin[3], const float dir[3]
     rayLen[hand] = length;
 }
 
+void VRAsyncRenderer::setRayVisible(int hand, bool visible)
+{
+    if (hand < 0 || hand > 1) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(batchMutex);
+    rayVisible[hand] = visible;
+}
+
 long VRAsyncRenderer::currentTriangleCount()
 {
     std::lock_guard<std::mutex> lock(batchMutex);
@@ -321,8 +337,9 @@ long VRAsyncRenderer::currentLineVertexCount()
     return currentLineVerts;
 }
 
-uint32_t VRAsyncRenderer::primitiveId(const SoNode* node, long long part)
+uint32_t VRAsyncRenderer::primitiveId(const SoPath* path, long long part)
 {
+    const SoNode* node = (path && path->getLength() > 0) ? path->getTail() : nullptr;
     std::lock_guard<std::mutex> idLock(idMutex);
     auto& sub = idRegistry[node];
     auto it = sub.find(part);
@@ -332,7 +349,31 @@ uint32_t VRAsyncRenderer::primitiveId(const SoNode* node, long long part)
     const uint32_t id = static_cast<uint32_t>(totalIds + 1);
     totalIds++;
     sub.emplace(part, id);
+    if (path) {
+        idPaths.emplace(id, new SoPath(*path));
+    }
     return id;
+}
+
+std::string VRAsyncRenderer::pathInfoForId(uint32_t id)
+{
+    std::lock_guard<std::mutex> idLock(idMutex);
+    auto it = idPaths.find(id);
+    if (it == idPaths.end() || !it->second) {
+        return {};
+    }
+    const SoPath* p = it->second;
+    std::string info;
+    for (int i = 0; i < p->getLength(); i++) {
+        const SbName name = p->getNode(i)->getName();
+        if (name.getLength() > 0) {
+            if (!info.empty()) {
+                info += " / ";
+            }
+            info += name.getString();
+        }
+    }
+    return info;
 }
 
 void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
@@ -373,9 +414,10 @@ void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
                                    {p[i][0], p[i][1], p[i][2], n[0], n[1], n[2],
                                     0.7f, 0.7f, 0.75f});
             }
-            const SoNode* owner = a->getCurPath() ? a->getCurPath()->getTail() : nullptr;
+            const SoPath* curPath = a->getCurPath();
+            const SoNode* owner = curPath ? curPath->getTail() : nullptr;
             const size_t t = c->triCounter[owner]++;
-            const uint32_t id = self->primitiveId(owner, facePartOf(owner, t));
+            const uint32_t id = self->primitiveId(curPath, facePartOf(owner, t));
             for (int i = 0; i < 3; i++) {
                 batch.ids.push_back(id);
             }
@@ -399,9 +441,10 @@ void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
                                    {p[0], p[1], p[2], 0.f, 0.f, 0.f,
                                     0.05f, 0.05f, 0.05f});
         }
-        const SoNode* owner = a->getCurPath() ? a->getCurPath()->getTail() : nullptr;
+        const SoPath* curPath = a->getCurPath();
+        const SoNode* owner = curPath ? curPath->getTail() : nullptr;
         const size_t s = c->segCounter[owner]++;
-        const uint32_t id = self->primitiveId(owner, linePartOf(owner, s));
+        const uint32_t id = self->primitiveId(curPath, linePartOf(owner, s));
         for (int i = 0; i < 2; i++) {
             batch.lineIds.push_back(id);
         }
@@ -885,13 +928,15 @@ void VRAsyncRenderer::run()
                 gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, ident);
                 for (int h = 0; h < 2; h++) {
                     float o[3], d[3], len;
+                    bool visible;
                     {
                         std::lock_guard<std::mutex> lock(batchMutex);
                         memcpy(o, rayOrigin[h], sizeof(o));
                         memcpy(d, rayDir[h], sizeof(d));
                         len = rayLen[h];
+                        visible = rayVisible[h];
                     }
-                    if (len <= 0.f) {
+                    if (len <= 0.f || !visible) {
                         continue;
                     }
                     // the pick ray is clipped at the intersection point

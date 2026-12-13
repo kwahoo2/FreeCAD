@@ -14,10 +14,12 @@
 #include <Inventor/SbViewportRegion.h>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
 class SoNode;
+class SoPath;
 class QOpenGLContext;
 
 class VRAsyncRenderer : public QThread
@@ -32,8 +34,10 @@ public:
     void setEyeViewProj(int eye, const float m[16]);
     void setWorldMatrix(const float m[16]);   // per-frame world transform (locomotion)
     // selection ray for a hand, in stage space (drawn with identity world);
-    // length <= 0 hides the ray
+    // length <= 0 disables picking for that hand
     void setRay(int hand, const float origin[3], const float dir[3], float length);
+    // visibility of the drawn ray only (picking still uses the full ray length)
+    void setRayVisible(int hand, bool visible);
     // controller model (Inventor .iv) extracted once, drawn per hand at ctrlPose;
     // pose is a stage-space matrix, column-major
     bool loadControllerModel(const char* path);
@@ -42,6 +46,9 @@ public:
     // renders object ids into an id buffer; the center pixel gives id + depth.
     // Returns false when the ray hit nothing. Point is in stage space.
     bool getLastPick(uint32_t* id, float point[3]);
+    // names of the scene-graph nodes on the picked primitive's path (for reporting
+    // the picked object, like SoRayPickAction's picked path)
+    std::string pathInfoForId(uint32_t id);
 
     // producer side (main thread): extract the scene and publish the batch
     void extractAndPublish();
@@ -62,7 +69,7 @@ private:
     struct Batch;
     // stable id for a primitive group (face/edge) of a scene node; part is the
     // face/line index derived from the shape's partIndex/coordIndex fields
-    uint32_t primitiveId(const SoNode* node, long long part);
+    uint32_t primitiveId(const SoPath* path, long long part);
     void extractBatch(SoNode* root, Batch& batch);
 
     struct Batch {
@@ -84,6 +91,7 @@ private:
     float rayOrigin[2][3] = {};
     float rayDir[2][3] = {};
     float rayLen[2] = {0.f, 0.f};
+    bool rayVisible[2] = {false, false};
     float ctrlPose[2][16] = {
         {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
         {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}
@@ -104,6 +112,7 @@ private:
 
     std::mutex idMutex;
     std::unordered_map<const SoNode*, std::unordered_map<long long, uint32_t>> idRegistry;
+    std::unordered_map<uint32_t, SoPath*> idPaths;  // id -> scene path of the group
     size_t totalIds = 0;
 
     QSemaphore go {0};
