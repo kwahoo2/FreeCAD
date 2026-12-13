@@ -894,9 +894,6 @@ void VRAsyncRenderer::run()
             gl.glUniform1ui(uHighlightId, curPickId);
         }
 
-        if (frameNo % 40 == 0) {
-            qWarning("VRAsyncRenderer: frame worldM tx=%f ty=%f tz=%f", wm[12], wm[13], wm[14]);
-        }
         const int halfW = width / 2;
         for (int eye = 0; eye < 2; eye++) {
             const int x0 = eye * halfW;

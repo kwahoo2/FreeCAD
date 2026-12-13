@@ -442,8 +442,8 @@ void CoinXRWidget::renderXrFrame()
                 }
                 // selection ray from the right controller only, in stage space (the
                 // worker draws it with identity world); direction = controller -Z.
-                // The ray is drawn only while the right trigger is held; the GPU pick
-                // always uses the full ray length.
+                // Both the drawn ray and the GPU picking (id pass, hit sphere,
+                // preselection) are active only while the right trigger is held.
                 {
                     const SbVec3f p = conTrans[1]->translation.getValue();
                     const SbRotation r = conRotat[1]->rotation.getValue();
@@ -451,7 +451,6 @@ void CoinXRWidget::renderXrFrame()
                     r.multVec(SbVec3f(0.0f, 0.0f, -1.0f), d);
                     const float o[3] = {p[0], p[1], p[2]};
                     const float dv[3] = {d[0], d[1], d[2]};
-                    asyncRenderer->setRay(1, o, dv, 10.0f);
                     float trigger = 0.f;
                     {
                         std::lock_guard<std::mutex> lock(vrMutex);
@@ -460,7 +459,9 @@ void CoinXRWidget::renderXrFrame()
                             trigger = it->second;
                         }
                     }
-                    asyncRenderer->setRayVisible(1, trigger >= 0.5f);
+                    const bool trig = trigger >= 0.5f;
+                    asyncRenderer->setRay(1, o, dv, trig ? 10.0f : 0.0f);
+                    asyncRenderer->setRayVisible(1, trig);
                 }
                 // controller poses in stage space, column-major (transpose of the
                 // Coin row-vector matrix built from rotation + translation)
