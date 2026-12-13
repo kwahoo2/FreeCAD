@@ -13,15 +13,18 @@
 #include <QSemaphore>
 #include <Inventor/SbViewportRegion.h>
 #include <array>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 class SoNode;
 class SoPath;
+class SoCallbackAction;
 class QOpenGLContext;
 
 class VRAsyncRenderer : public QThread
@@ -58,8 +61,14 @@ public:
     // partIndex); isLine tells whether the group came from a line shape
     long long partForId(uint32_t id, bool* isLine = nullptr);
 
-    // producer side (main thread): extract the scene and publish the batch
-    void extractAndPublish();
+    // producer side, progressive: startExtraction() queues the scene's geometry
+    // leaves (shape/line nodes, as SoPaths from the scene root so ids keep
+    // resolving), grouped by their top-level object and ordered nearest-to-headPos
+    // first; a dedicated extractor thread then pulls leaves off the queue and
+    // publishes each as a chunk the worker appends to the GPU buffers and renders
+    // immediately, so the GUI thread never blocks on scene traversal
+    void startExtraction(SoNode* root, const float headPos[3]);
+    bool extractionDone();
     // render the already-published batch again (no re-extraction)
     void renderPublished() { go.release(); }
     // main thread waits until the worker finished rendering the published batch
@@ -79,7 +88,10 @@ private:
     // face/line index derived from the shape's partIndex/coordIndex fields
     uint32_t primitiveId(const SoPath* path, long long part, bool isLine,
                          const float* faceNormal = nullptr);
-    void extractBatch(SoNode* root, Batch& batch);
+    struct ExtractCbCtx;
+    void setupExtractCallbacks(SoCallbackAction& action, ExtractCbCtx& ctx);
+    void extractBatch(SoNode* root, Batch& batch);   // whole-subtree extraction
+    void extractBatchPath(SoPath* path, Batch& batch);  // single-leaf extraction via path
 
     struct Batch {
         std::vector<float> verts;     // pos3 + normal3 + color3 per triangle vertex (scene space)
@@ -113,15 +125,26 @@ private:
     float lastPickNormal[3] = {};
 
     std::mutex batchMutex;
-    Batch pending;
+    std::vector<Batch> pendingChunks;  // newly extracted objects, appended by the worker
     bool hasPending = false;
-    Batch current;
-    bool hasCurrent = false;
     long currentTris = 0;
     long currentLineVerts = 0;
 
+    // extractor thread state; the scene is only read here (the document is not
+    // modified while the VR view is active), so traversal off the GUI thread is safe
+    std::mutex extractMutex;
+    std::condition_variable extractCv;
+    std::thread extractor;
+    bool extractStop = false;
+    std::vector<SoPath*> extractQueue;  // owned (ref'd) paths to geometry leaves
+    size_t extractIdx = 0;
+    bool extractFinished = true;
+    void extractorLoop();
+
     std::mutex idMutex;
+    std::thread::id mainThreadId;  // label resolution uses GUI APIs, main thread only
     std::unordered_map<const SoNode*, std::unordered_map<long long, uint32_t>> idRegistry;
+    std::unordered_map<const SoNode*, std::string> leafLabels;  // leaf shape -> label, resolved on the main thread
     std::unordered_map<uint32_t, std::string> idLabels;  // id -> object label from the path
     std::unordered_map<uint32_t, std::pair<long long, bool>> idPartInfo;  // id -> (part, isLine)
     std::unordered_map<uint32_t, std::array<float, 3>> idNormals;  // id -> scene-space face normal

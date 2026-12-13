@@ -17,8 +17,12 @@
 #include <Inventor/nodes/SoIndexedLineSet.h>
 #include <Inventor/SoPath.h>
 #include <Inventor/actions/SoCallbackAction.h>
+#include <Inventor/actions/SoGetBoundingBoxAction.h>
+#include <Inventor/nodes/SoGroup.h>
+#include <Inventor/nodes/SoSwitch.h>
 #include <Inventor/fields/SoMFInt32.h>
 #include <Inventor/fields/SoField.h>
+
 
 
 #include <Inventor/SbMatrix.h>
@@ -262,11 +266,17 @@ GLuint compileShader(QOpenGLFunctions_4_5_Core* gl, GLenum type, const char* src
 
 }  // namespace
 
-VRAsyncRenderer::VRAsyncRenderer() = default;
+VRAsyncRenderer::VRAsyncRenderer()
+    : mainThreadId(std::this_thread::get_id())
+{
+}
 
 VRAsyncRenderer::~VRAsyncRenderer()
 {
     stop();
+    std::lock_guard<std::mutex> lock(extractMutex);
+    for (auto* p : extractQueue)
+        p->unref();
 }
 
 void VRAsyncRenderer::setShareContext(QOpenGLContext* ctx)
@@ -348,8 +358,17 @@ uint32_t VRAsyncRenderer::primitiveId(const SoPath* path, long long part, bool i
     if (faceNormal) {
         idNormals.emplace(id, std::array<float, 3>{{faceNormal[0], faceNormal[1], faceNormal[2]}});
     }
-    if (path && labelResolver) {
-        idLabels.emplace(id, labelResolver(path));
+    if (path) {
+        // GUI label lookup is main-thread only; scene leaves are pre-resolved in
+        // startExtraction(), other paths (e.g. the controller model) are extracted
+        // on the main thread and can call the resolver directly
+        auto lit = leafLabels.find(node);
+        if (lit != leafLabels.end()) {
+            idLabels.emplace(id, lit->second);
+        }
+        else if (labelResolver && std::this_thread::get_id() == mainThreadId) {
+            idLabels.emplace(id, labelResolver(path));
+        }
     }
     return id;
 }
@@ -377,19 +396,19 @@ long long VRAsyncRenderer::partForId(uint32_t id, bool* isLine)
     return it->second.first;
 }
 
-void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
+struct VRAsyncRenderer::ExtractCbCtx {
+    VRAsyncRenderer* self;
+    Batch* batch;
+    std::unordered_map<const SoNode*, size_t> triCounter;
+    std::unordered_map<const SoNode*, size_t> segCounter;
+};
+
+void VRAsyncRenderer::setupExtractCallbacks(SoCallbackAction& action, ExtractCbCtx& cbCtx)
 {
-    struct CbCtx {
-        VRAsyncRenderer* self;
-        Batch* batch;
-        std::unordered_map<const SoNode*, size_t> triCounter;
-        std::unordered_map<const SoNode*, size_t> segCounter;
-    } cbCtx {this, &batch, {}, {}};
-    SoCallbackAction action(vpReg);
     action.addTriangleCallback(SoShape::getClassTypeId(),
         [](void* userdata, SoCallbackAction* a, const SoPrimitiveVertex* v0,
            const SoPrimitiveVertex* v1, const SoPrimitiveVertex* v2) {
-            auto* c = static_cast<CbCtx*>(userdata);
+            auto* c = static_cast<ExtractCbCtx*>(userdata);
             VRAsyncRenderer* self = c->self;
             Batch& batch = *c->batch;
             const SbMatrix mm = a->getModelMatrix();
@@ -432,7 +451,7 @@ void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
     // (SoBrepEdgeSet) or plain SoLineSet; both are extracted as line segments
     auto lineCb = [](void* userdata, SoCallbackAction* a, const SoPrimitiveVertex* v0,
                      const SoPrimitiveVertex* v1) {
-        auto* c = static_cast<CbCtx*>(userdata);
+        auto* c = static_cast<ExtractCbCtx*>(userdata);
         VRAsyncRenderer* self = c->self;
         Batch& batch = *c->batch;
         const SbMatrix mm = a->getModelMatrix();
@@ -456,28 +475,156 @@ void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
     };
     action.addLineSegmentCallback(SoIndexedLineSet::getClassTypeId(), lineCb, &cbCtx);
     action.addLineSegmentCallback(SoLineSet::getClassTypeId(), lineCb, &cbCtx);
+}
+
+void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
+{
+    SoCallbackAction action(vpReg);
+    ExtractCbCtx ctx {this, &batch, {}, {}};
+    setupExtractCallbacks(action, ctx);
     action.apply(root);
 }
 
-void VRAsyncRenderer::extractAndPublish()
+void VRAsyncRenderer::extractBatchPath(SoPath* path, Batch& batch)
 {
-    if (!scene) {
+    SoCallbackAction action(vpReg);
+    ExtractCbCtx ctx {this, &batch, {}, {}};
+    setupExtractCallbacks(action, ctx);
+    action.apply(path);
+}
+
+namespace {
+
+// DFS collecting SoPaths to geometry leaves (shapes, line sets). Paths stay rooted
+// at the real scene root, so primitive-id and label resolution keep working.
+// rank is the sort key inherited from the top-level ancestor.
+void collectLeafPaths(SoNode* node, SoPath* path, float rank,
+                      std::vector<std::pair<float, SoPath*>>& out)
+{
+    if (auto* g = dynamic_cast<SoGroup*>(node)) {
+        if (auto* sw = dynamic_cast<SoSwitch*>(node)) {
+            const int w = sw->whichChild.getValue();
+            if (w == SO_SWITCH_NONE)
+                return;
+            if (w != SO_SWITCH_ALL && w != SO_SWITCH_INHERIT) {
+                if (w < 0 || w >= g->getNumChildren())
+                    return;
+                SoPath* cp = new SoPath(*path);
+                cp->append(g->getChild(w));
+                collectLeafPaths(g->getChild(w), cp, rank, out);
+                cp->unref();
+                return;
+            }
+        }
+        for (int i = 0; i < g->getNumChildren(); i++) {
+            SoNode* ch = g->getChild(i);
+            SoPath* cp = new SoPath(*path);
+            cp->append(ch);
+            collectLeafPaths(ch, cp, rank, out);
+            cp->unref();
+        }
         return;
     }
-    Batch batch;
-    extractBatch(scene, batch);
-    {
-        std::lock_guard<std::mutex> idLock(idMutex);
-        qWarning("VRAsyncRenderer: extracted %zu triangles, %zu line vertices, %zu primitive groups",
-                 batch.vertexCount / 3, batch.lineVertexCount, totalIds);
+    if (node->isOfType(SoShape::getClassTypeId()) ||
+        node->isOfType(SoLineSet::getClassTypeId()) ||
+        node->isOfType(SoIndexedLineSet::getClassTypeId())) {
+        out.push_back({rank, new SoPath(*path)});
     }
+}
 
-    {
-        std::lock_guard<std::mutex> lock(batchMutex);
-        pending = std::move(batch);
-        hasPending = true;
+}
+
+void VRAsyncRenderer::startExtraction(SoNode* root, const float headPos[3])
+{
+    std::lock_guard<std::mutex> lock(extractMutex);
+    for (auto* p : extractQueue)
+        p->unref();
+    extractQueue.clear();
+    extractIdx = 0;
+    extractFinished = false;
+    if (!root) {
+        extractFinished = true;
+        return;
     }
-    go.release();
+    // rank top-level objects by bbox-center distance to the head so the visible
+    // area is queued first; leaf paths inherit their ancestor's rank
+    std::vector<std::pair<float, SoNode*>> items;
+    if (auto* g = dynamic_cast<SoGroup*>(root)) {
+        for (int i = 0; i < g->getNumChildren(); i++) {
+            SoNode* child = g->getChild(i);
+            SoGetBoundingBoxAction bboxAct(vpReg);
+            bboxAct.apply(child);
+            SbVec3f c = bboxAct.getBoundingBox().getCenter();
+            float dx = c[0] - headPos[0], dy = c[1] - headPos[1], dz = c[2] - headPos[2];
+            items.push_back({dx * dx + dy * dy + dz * dz, child});
+        }
+    }
+    else {
+        items.push_back({0.0f, root});
+    }
+    std::sort(items.begin(), items.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::pair<float, SoPath*>> units;
+    for (auto& it : items) {
+        SoPath* p = new SoPath();
+        p->setHead(root);
+        p->append(it.second);
+        collectLeafPaths(it.second, p, it.first, units);
+        p->unref();
+    }
+    qWarning("VRAsyncRenderer: collected %zu leaf paths", units.size());
+    std::stable_sort(units.begin(), units.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (auto& u : units)
+        extractQueue.push_back(u.second);
+    // resolve document-object labels here on the main thread (the resolver calls
+    // GUI APIs); the extractor thread only looks them up by leaf node
+    if (labelResolver) {
+        std::lock_guard<std::mutex> idLock(idMutex);
+        for (auto* p : extractQueue)
+            leafLabels[p->getTail()] = labelResolver(p);
+    }
+    qWarning("VRAsyncRenderer: extraction queued %zu geometry leaves", extractQueue.size());
+    if (!extractor.joinable())
+        extractor = std::thread(&VRAsyncRenderer::extractorLoop, this);
+    extractCv.notify_all();
+}
+
+void VRAsyncRenderer::extractorLoop()
+{
+    size_t logged = 0;
+    for (;;) {
+        SoPath* path = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(extractMutex);
+            extractCv.wait(lock, [this] {
+                return extractStop || extractIdx < extractQueue.size();
+            });
+            if (extractStop)
+                return;
+            path = extractQueue[extractIdx++];
+            if (extractIdx >= extractQueue.size())
+                extractFinished = true;
+        }
+        Batch b;
+        extractBatchPath(path, b);
+        if (b.vertexCount > 0 || b.lineVertexCount > 0) {
+            std::lock_guard<std::mutex> lock(batchMutex);
+            pendingChunks.push_back(std::move(b));
+            hasPending = true;
+        }
+        if (extractIdx - logged >= 20 || extractFinished) {
+            qWarning("VRAsyncRenderer: extraction progress %zu/%zu leaves (%zu tris so far)",
+                     extractIdx, extractQueue.size(), static_cast<long>(currentTriangleCount()));
+            logged = extractIdx;
+        }
+    }
+}
+
+bool VRAsyncRenderer::extractionDone()
+{
+    std::lock_guard<std::mutex> lock(extractMutex);
+    return extractFinished;
 }
 
 bool VRAsyncRenderer::loadControllerModel(const char* path)
@@ -534,6 +681,13 @@ bool VRAsyncRenderer::waitDone()
 
 void VRAsyncRenderer::stop()
 {
+    {
+        std::lock_guard<std::mutex> lock(extractMutex);
+        extractStop = true;
+    }
+    extractCv.notify_all();
+    if (extractor.joinable())
+        extractor.join();
     quitFlag = true;
     go.release();
     wait(5000);
@@ -552,6 +706,8 @@ void VRAsyncRenderer::run()
 
     QOpenGLFunctions_4_5_Core gl;
     gl.initializeOpenGLFunctions();
+    qWarning("VRAsyncRenderer: worker GL renderer: %s | vendor: %s",
+             (const char*)gl.glGetString(GL_RENDERER), (const char*)gl.glGetString(GL_VENDOR));
 
     GLuint vs = compileShader(&gl, GL_VERTEX_SHADER, kVertShader);
     GLuint fs = compileShader(&gl, GL_FRAGMENT_SHADER, kFragShader);
@@ -748,8 +904,30 @@ void VRAsyncRenderer::run()
 
     ready.release();
 
+    // appends the [oldCount, newCount) range of an accumulated buffer to its VBO;
+    // capacity grows by doubling and reallocation re-sends the whole buffer
+    auto appendBuffer = [&](GLuint buf, GLsizeiptr& cap, size_t elemBytes,
+                            size_t oldCount, size_t newCount, const void* data) {
+        if (newCount <= oldCount)
+            return;
+        gl.glBindBuffer(GL_ARRAY_BUFFER, buf);
+        size_t need = newCount * elemBytes;
+        if (need > static_cast<size_t>(cap)) {
+            cap = static_cast<GLsizeiptr>(std::max<size_t>(cap * 2, need));
+            gl.glBufferData(GL_ARRAY_BUFFER, cap, nullptr, GL_DYNAMIC_DRAW);
+            gl.glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(need), data);
+        }
+        else {
+            gl.glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(oldCount * elemBytes),
+                               static_cast<GLsizeiptr>((newCount - oldCount) * elemBytes),
+                               static_cast<const char*>(data) + oldCount * elemBytes);
+        }
+    };
+
     Batch local;
-    bool uploaded = false;
+    size_t uploadedVerts = 0;
+    size_t uploadedLineVerts = 0;
+    GLsizeiptr capAttrs = 0, capIds = 0, capLineAttrs = 0, capLineIds = 0;
     std::unordered_map<uint32_t, std::array<float, 3>> idNormalsLocal;
     Batch ctrlLocal;
     bool ctrlUploaded = false;
@@ -768,13 +946,19 @@ void VRAsyncRenderer::run()
         {
             std::lock_guard<std::mutex> lock(batchMutex);
             if (hasPending) {
-                current = std::move(pending);
+                std::vector<Batch> chunks;
+                chunks.swap(pendingChunks);
                 hasPending = false;
-                hasCurrent = true;
-                currentTris = static_cast<long>(current.vertexCount / 3);
-                currentLineVerts = static_cast<long>(current.lineVertexCount);
-                local = current;
-                uploaded = false;
+                for (auto& ch : chunks) {
+                    local.verts.insert(local.verts.end(), ch.verts.begin(), ch.verts.end());
+                    local.ids.insert(local.ids.end(), ch.ids.begin(), ch.ids.end());
+                    local.vertexCount += ch.vertexCount;
+                    local.lineVerts.insert(local.lineVerts.end(), ch.lineVerts.begin(), ch.lineVerts.end());
+                    local.lineIds.insert(local.lineIds.end(), ch.lineIds.begin(), ch.lineIds.end());
+                    local.lineVertexCount += ch.lineVertexCount;
+                }
+                currentTris = static_cast<long>(local.vertexCount / 3);
+                currentLineVerts = static_cast<long>(local.lineVertexCount);
                 idNormalsLocal = idNormals;
             }
             if (hasCtrlBatch && !ctrlUploaded) {
@@ -783,29 +967,12 @@ void VRAsyncRenderer::run()
             }
         }
         gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        if (!uploaded) {
-            if (local.vertexCount > 0) {
-                gl.glBindBuffer(GL_ARRAY_BUFFER, vboAttrs);
-                gl.glBufferData(GL_ARRAY_BUFFER,
-                                static_cast<GLsizeiptr>(local.verts.size() * sizeof(float)),
-                                local.verts.data(), GL_STATIC_DRAW);
-                gl.glBindBuffer(GL_ARRAY_BUFFER, vboIds);
-                gl.glBufferData(GL_ARRAY_BUFFER,
-                                static_cast<GLsizeiptr>(local.ids.size() * sizeof(uint32_t)),
-                                local.ids.data(), GL_STATIC_DRAW);
-            }
-            if (local.lineVertexCount > 0) {
-                gl.glBindBuffer(GL_ARRAY_BUFFER, vboLineAttrs);
-                gl.glBufferData(GL_ARRAY_BUFFER,
-                                static_cast<GLsizeiptr>(local.lineVerts.size() * sizeof(float)),
-                                local.lineVerts.data(), GL_STATIC_DRAW);
-                gl.glBindBuffer(GL_ARRAY_BUFFER, vboLineIds);
-                gl.glBufferData(GL_ARRAY_BUFFER,
-                                static_cast<GLsizeiptr>(local.lineIds.size() * sizeof(uint32_t)),
-                                local.lineIds.data(), GL_STATIC_DRAW);
-            }
-            uploaded = true;
-        }
+        appendBuffer(vboAttrs, capAttrs, 9 * sizeof(float), uploadedVerts, local.vertexCount, local.verts.data());
+        appendBuffer(vboIds, capIds, sizeof(uint32_t), uploadedVerts, local.vertexCount, local.ids.data());
+        appendBuffer(vboLineAttrs, capLineAttrs, 9 * sizeof(float), uploadedLineVerts, local.lineVertexCount, local.lineVerts.data());
+        appendBuffer(vboLineIds, capLineIds, sizeof(uint32_t), uploadedLineVerts, local.lineVertexCount, local.lineIds.data());
+        uploadedVerts = local.vertexCount;
+        uploadedLineVerts = local.lineVertexCount;
         if (ctrlUploaded && !ctrlGpuUploaded) {
             if (ctrlLocal.vertexCount > 0) {
                 gl.glBindBuffer(GL_ARRAY_BUFFER, vboCtrlAttrs);

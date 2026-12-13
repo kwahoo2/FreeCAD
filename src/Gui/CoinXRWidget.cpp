@@ -493,15 +493,20 @@ void CoinXRWidget::renderXrFrame()
                     asyncRenderer->setControllerPose(i, m);
                 }
                 if (asyncFrames == 0) {
-                    // extract once at startup; later frames only re-render the published batch
+                    // hand the scene to the extractor thread: it publishes geometry
+                    // leaves progressively, so opening a big model does not freeze the UI
                     vpReg.setViewportPixels(0, 0, static_cast<short>(m_nRenderWidth) / 2,
                                             static_cast<short>(m_nRenderHeight));
                     asyncRenderer->setScene(scene, vpReg);
-                    asyncRenderer->extractAndPublish();
+                    float headPos[3] = {0.f, 0.f, 0.f};
+                    if (eyeViewStates.size() >= 2) {
+                        headPos[0] = 0.5f * (eyeViewStates[0].pose.position.x + eyeViewStates[1].pose.position.x);
+                        headPos[1] = 0.5f * (eyeViewStates[0].pose.position.y + eyeViewStates[1].pose.position.y);
+                        headPos[2] = 0.5f * (eyeViewStates[0].pose.position.z + eyeViewStates[1].pose.position.z);
+                    }
+                    asyncRenderer->startExtraction(scene, headPos);
                 }
-                else {
-                    asyncRenderer->renderPublished();
-                }
+                asyncRenderer->renderPublished();
                 asyncRenderer->waitDone();
                 asyncFrames++;
 
