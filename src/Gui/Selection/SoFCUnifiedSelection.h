@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <list>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -414,6 +415,7 @@ public:
     template<class T>
     static std::shared_ptr<T> getSecondaryActionContext(SoAction* action, SoNode* node)
     {
+        std::lock_guard<std::mutex> lock(ActionStacksMutex);
         auto it = ActionStacks.find(action);
         if (it == ActionStacks.end()) {
             return std::shared_ptr<T>();
@@ -512,6 +514,10 @@ protected:
 
     static Stack SelStack;
     static std::unordered_map<SoAction*, Stack> ActionStacks;
+    // guards ActionStacks only: actions can run on non-GUI threads (e.g. the VR
+    // async renderer's extractor thread), and the map itself is shared by all of
+    // them; the per-action Stack elements stay owned by their action's thread
+    static std::mutex ActionStacksMutex;
     struct StackComp
     {
         bool operator()(const Stack& a, const Stack& b) const;

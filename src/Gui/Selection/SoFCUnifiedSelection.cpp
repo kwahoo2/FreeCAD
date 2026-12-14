@@ -1376,6 +1376,7 @@ static void so_bbox_cleanup()
 
 SoFCSelectionRoot::Stack SoFCSelectionRoot::SelStack;
 std::unordered_map<SoAction*, SoFCSelectionRoot::Stack> SoFCSelectionRoot::ActionStacks;
+std::mutex SoFCSelectionRoot::ActionStacksMutex;
 SoFCSelectionRoot::ColorStack SoFCSelectionRoot::SelColorStack;
 SoFCSelectionRoot::ColorStack SoFCSelectionRoot::HlColorStack;
 SoFCSelectionRoot* SoFCSelectionRoot::ShapeColorNode;
@@ -1499,12 +1500,17 @@ std::pair<bool, SoFCSelectionContextBasePtr*> SoFCSelectionRoot::findActionConte
         res.first = static_cast<SoSelectionElementAction*>(action)->isSecondary();
     }
 
-    auto it = ActionStacks.find(action);
-    if (it == ActionStacks.end() || it->second.empty()) {
-        return res;
+    SoFCSelectionRoot::Stack* stackPtr = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(ActionStacksMutex);
+        auto it = ActionStacks.find(action);
+        if (it == ActionStacks.end() || it->second.empty()) {
+            return res;
+        }
+        stackPtr = &it->second;
     }
 
-    auto& stack = it->second;
+    auto& stack = *stackPtr;
 
     if (res.first) {
         auto back = dynamic_cast<SoFCSelectionRoot*>(stack.back());
@@ -1933,6 +1939,7 @@ void SoFCSelectionRoot::resetContext()
 
 void SoFCSelectionRoot::moveActionStack(SoAction* from, SoAction* to, bool erase)
 {
+    std::lock_guard<std::mutex> lock(ActionStacksMutex);
     auto it = ActionStacks.find(from);
     if (it == ActionStacks.end()) {
         return;
@@ -1946,7 +1953,10 @@ void SoFCSelectionRoot::moveActionStack(SoAction* from, SoAction* to, bool erase
 }
 
 #define BEGIN_ACTION \
-    auto& stack = ActionStacks[action]; \
+    auto& stack = [&]() -> Stack& { \
+        std::lock_guard<std::mutex> _lk(ActionStacksMutex); \
+        return ActionStacks[action]; \
+    }(); \
     if (ViewParams::instance()->getCoinCycleCheck() && !stack.nodeSet.insert(this).second) { \
         std::time_t t = std::time(0); \
         if (_CyclicLastReported < t) { \
@@ -1964,8 +1974,10 @@ void SoFCSelectionRoot::moveActionStack(SoAction* from, SoAction* to, bool erase
     else { \
         stack.nodeSet.erase(this); \
         stack.pop_back(); \
-        if (stack.empty()) \
+        if (stack.empty()) { \
+            std::lock_guard<std::mutex> _lk(ActionStacksMutex); \
             ActionStacks.erase(action); \
+        } \
     }
 
 void SoFCSelectionRoot::pick(SoPickAction* action)
