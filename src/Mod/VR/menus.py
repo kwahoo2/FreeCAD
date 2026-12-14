@@ -111,7 +111,7 @@ def _on_trigger_released(name, hand):
     if origin is not None:
         picked, tail, tex, point = _pick(_con_menu.get_menu_scenegraph(), origin, direction)
         if picked is not None:
-            widget = _con_menu.find_picked_widget(tail, tex)
+            widget = _con_menu.find_picked_widget(tail, tex, point)
             _process_menu_selection(widget)
             _ray.update(origin, direction, SbVec3f(*point))
         else:
@@ -138,6 +138,15 @@ def _tick():
                     _ray.update(origin, direction, SbVec3f(*point))
                 else:
                     _ray.update(origin, direction)
+
+
+def _notify_menu_content_changed():
+    # async renderer: re-extract the menu scenegraphs (colors/slider bar/text);
+    # no-op in the standard Coin renderer
+    try:
+        Gui.VR.menuContentChanged()
+    except Exception:
+        pass
 
 
 def _process_menu_selection(widget):
@@ -198,6 +207,7 @@ def _process_menu_selection(widget):
         _con_menu.hide_menu()
         locomotion.set_menu_visible(False)
         _con_menu.close_button.select(False)
+    _notify_menu_content_changed()
 
 
 def _read_preferences():
@@ -214,6 +224,7 @@ def _read_preferences():
     _con_menu.select_widget_by_name("lin_speed_slider", locomotion.user_mov_speed)
     _con_menu.select_widget_by_name("rot_speed_slider", locomotion.user_rot_speed)
     _con_menu.select_widget_by_name("teleport_mode_button")
+    _notify_menu_content_changed()
 
 
 def _start():

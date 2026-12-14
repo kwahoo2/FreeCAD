@@ -20,8 +20,10 @@
 #include <Inventor/actions/SoGetBoundingBoxAction.h>
 #include <Inventor/nodes/SoGroup.h>
 #include <Inventor/nodes/SoSwitch.h>
+#include <Inventor/nodes/SoTransform.h>
 #include <Inventor/nodes/SoMaterial.h>
 #include <Inventor/nodes/SoMaterialBinding.h>
+#include <Inventor/nodes/SoBaseColor.h>
 #include <Inventor/fields/SoMFInt32.h>
 #include <Inventor/fields/SoField.h>
 
@@ -271,14 +273,17 @@ GLuint compileShader(QOpenGLFunctions_4_5_Core* gl, GLenum type, const char* src
 VRAsyncRenderer::VRAsyncRenderer()
     : mainThreadId(std::this_thread::get_id())
 {
+    for (int i = 0; i < 4; i++) {
+        for (int c = 0; c < 4; c++)
+            menuPoseM[i][c * 4 + c] = 1.0f;
+    }
 }
 
 VRAsyncRenderer::~VRAsyncRenderer()
 {
     stop();
     std::lock_guard<std::mutex> lock(extractMutex);
-    for (auto* p : extractQueue)
-        p->unref();
+    extractQueue.clear();  // ExtractUnit dtors unref the paths
 }
 
 void VRAsyncRenderer::setShareContext(QOpenGLContext* ctx)
@@ -329,6 +334,16 @@ void VRAsyncRenderer::setRayVisible(int hand, bool visible)
     }
     std::lock_guard<std::mutex> lock(batchMutex);
     rayVisible[hand] = visible;
+}
+
+void VRAsyncRenderer::setRayHit(int hand, const float point[3], bool valid)
+{
+    if (hand < 0 || hand > 1) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(batchMutex);
+    memcpy(rayHit[hand], point, sizeof(float) * 3);
+    rayHitValid[hand] = valid;
 }
 
 long VRAsyncRenderer::currentTriangleCount()
@@ -403,8 +418,10 @@ struct VRAsyncRenderer::ExtractCbCtx {
     Batch* batch;
     std::unordered_map<const SoNode*, size_t> triCounter;
     std::unordered_map<const SoNode*, size_t> segCounter;
-    const SoNode* curMat = nullptr;        // current SoMaterial in traversal order
+    const SoNode* curMat = nullptr;        // current SoMaterial (transparency source)
     const SoNode* curMatBinding = nullptr; // current SoMaterialBinding
+    const SoNode* curColor = nullptr;      // last SoBaseColor or SoMaterial (color source;
+                                           // both write the same diffuse-color element)
 };
 
 void VRAsyncRenderer::setupExtractCallbacks(SoCallbackAction& action, ExtractCbCtx& cbCtx)
@@ -413,12 +430,19 @@ void VRAsyncRenderer::setupExtractCallbacks(SoCallbackAction& action, ExtractCbC
     // from the model instead of a hardcoded gray
     action.addPreCallback(SoMaterial::getClassTypeId(),
         [](void* userdata, SoCallbackAction*, const SoNode* node) -> SoCallbackAction::Response {
-            static_cast<ExtractCbCtx*>(userdata)->curMat = node;
+            auto* c = static_cast<ExtractCbCtx*>(userdata);
+            c->curMat = node;
+            c->curColor = node;
             return SoCallbackAction::CONTINUE;
         }, &cbCtx);
     action.addPreCallback(SoMaterialBinding::getClassTypeId(),
         [](void* userdata, SoCallbackAction*, const SoNode* node) -> SoCallbackAction::Response {
             static_cast<ExtractCbCtx*>(userdata)->curMatBinding = node;
+            return SoCallbackAction::CONTINUE;
+        }, &cbCtx);
+    action.addPreCallback(SoBaseColor::getClassTypeId(),
+        [](void* userdata, SoCallbackAction*, const SoNode* node) -> SoCallbackAction::Response {
+            static_cast<ExtractCbCtx*>(userdata)->curColor = node;
             return SoCallbackAction::CONTINUE;
         }, &cbCtx);
     action.addTriangleCallback(SoShape::getClassTypeId(),
@@ -443,28 +467,38 @@ void VRAsyncRenderer::setupExtractCallbacks(SoCallbackAction& action, ExtractCbC
             const SoPath* curPath = a->getCurPath();
             const SoNode* owner = curPath ? curPath->getTail() : nullptr;
             const size_t t = c->triCounter[owner]++;
-            // material color/alpha for this triangle, honoring the current binding
+            // color/alpha follow Coin's state elements: SoBaseColor and
+            // SoMaterial.diffuseColor write the same element, so the last one in
+            // traversal order wins for the color; transparency is only written by
+            // SoMaterial and must not be suppressed by a pending SoBaseColor
             SbColor col(0.7f, 0.7f, 0.75f);
             float alpha = 1.0f;
+            int binding = SoMaterialBinding::OVERALL;
+            if (c->curMatBinding) {
+                binding = static_cast<const SoMaterialBinding*>(c->curMatBinding)->value.getValue();
+            }
+            size_t mi = 0;
+            if (binding == SoMaterialBinding::PER_FACE ||
+                binding == SoMaterialBinding::PER_FACE_INDEXED) {
+                mi = t;
+            }
+            else if (binding == SoMaterialBinding::PER_VERTEX ||
+                     binding == SoMaterialBinding::PER_VERTEX_INDEXED) {
+                mi = static_cast<size_t>(std::max(0, vs[0]->getMaterialIndex()));
+            }
+            if (c->curColor) {
+                if (auto* bc = dynamic_cast<const SoBaseColor*>(c->curColor)) {
+                    if (bc->rgb.getNum() > 0)
+                        col = bc->rgb[0];
+                }
+                else if (auto* m = dynamic_cast<const SoMaterial*>(c->curColor)) {
+                    const SoMFColor& dc = m->diffuseColor;
+                    if (dc.getNum() > 0)
+                        col = dc[static_cast<int>(mi < static_cast<size_t>(dc.getNum()) ? mi : 0)];
+                }
+            }
             if (c->curMat) {
                 auto* m = static_cast<const SoMaterial*>(c->curMat);
-                int binding = SoMaterialBinding::OVERALL;
-                if (c->curMatBinding) {
-                    binding = static_cast<const SoMaterialBinding*>(c->curMatBinding)->value.getValue();
-                }
-                size_t mi = 0;
-                if (binding == SoMaterialBinding::PER_FACE ||
-                    binding == SoMaterialBinding::PER_FACE_INDEXED) {
-                    mi = t;
-                }
-                else if (binding == SoMaterialBinding::PER_VERTEX ||
-                         binding == SoMaterialBinding::PER_VERTEX_INDEXED) {
-                    mi = static_cast<size_t>(std::max(0, vs[0]->getMaterialIndex()));
-                }
-                const SoMFColor& dc = m->diffuseColor;
-                if (dc.getNum() > 0) {
-                    col = dc[static_cast<int>(mi < static_cast<size_t>(dc.getNum()) ? mi : 0)];
-                }
                 const SoMFFloat& tr = m->transparency;
                 if (tr.getNum() > 0) {
                     const int ti = static_cast<int>(mi < static_cast<size_t>(tr.getNum()) ? mi : 0);
@@ -537,10 +571,12 @@ void VRAsyncRenderer::extractBatch(SoNode* root, Batch& batch)
     action.apply(root);
 }
 
-void VRAsyncRenderer::extractBatchPath(SoPath* path, Batch& batch)
+void VRAsyncRenderer::extractBatchPath(SoPath* path, const SoNode* mat,
+                                      const SoNode* matBinding, const SoNode* baseColor,
+                                      Batch& batch)
 {
     SoCallbackAction action(vpReg);
-    ExtractCbCtx ctx {this, &batch, {}, {}};
+    ExtractCbCtx ctx {this, &batch, {}, {}, mat, matBinding, baseColor ? baseColor : mat};
     setupExtractCallbacks(action, ctx);
     action.apply(path);
 }
@@ -549,30 +585,49 @@ namespace {
 
 // DFS collecting SoPaths to geometry leaves (shapes, line sets). Paths stay rooted
 // at the real scene root, so primitive-id and label resolution keep working.
-// rank is the sort key inherited from the top-level ancestor.
+// Coin state nodes (SoMaterial/SoMaterialBinding/SoBaseColor) that precede a child
+// in a group apply to it and everything after, so they are accumulated into the
+// unit's state. ignoreSwitch collects switch children even when the switch is off
+// (VR menus: visibility is handled at draw time, not at extraction).
 void collectLeafPaths(SoNode* node, SoPath* path, float rank,
-                      std::vector<std::pair<float, SoPath*>>& out)
+                      VRAsyncRenderer::ExtractUnit st,
+                      std::vector<VRAsyncRenderer::ExtractUnit>& out,
+                      bool ignoreSwitch)
 {
     if (auto* g = dynamic_cast<SoGroup*>(node)) {
-        if (auto* sw = dynamic_cast<SoSwitch*>(node)) {
-            const int w = sw->whichChild.getValue();
-            if (w == SO_SWITCH_NONE)
-                return;
-            if (w != SO_SWITCH_ALL && w != SO_SWITCH_INHERIT) {
-                if (w < 0 || w >= g->getNumChildren())
+        if (!ignoreSwitch) {
+            if (auto* sw = dynamic_cast<SoSwitch*>(node)) {
+                const int w = sw->whichChild.getValue();
+                if (w == SO_SWITCH_NONE)
                     return;
-                SoPath* cp = new SoPath(*path);
-                cp->append(g->getChild(w));
-                collectLeafPaths(g->getChild(w), cp, rank, out);
-                cp->unref();
-                return;
+                if (w != SO_SWITCH_ALL && w != SO_SWITCH_INHERIT) {
+                    if (w < 0 || w >= g->getNumChildren())
+                        return;
+                    SoPath* cp = new SoPath(*path);
+                    cp->append(g->getChild(w));
+                    collectLeafPaths(g->getChild(w), cp, rank, st, out, ignoreSwitch);
+                    cp->unref();
+                    return;
+                }
             }
         }
         for (int i = 0; i < g->getNumChildren(); i++) {
             SoNode* ch = g->getChild(i);
+            if (ch->isOfType(SoMaterial::getClassTypeId())) {
+                st.mat = ch;
+                continue;
+            }
+            if (ch->isOfType(SoMaterialBinding::getClassTypeId())) {
+                st.matBinding = ch;
+                continue;
+            }
+            if (ch->isOfType(SoBaseColor::getClassTypeId())) {
+                st.baseColor = ch;
+                continue;
+            }
             SoPath* cp = new SoPath(*path);
             cp->append(ch);
-            collectLeafPaths(ch, cp, rank, out);
+            collectLeafPaths(ch, cp, rank, st, out, ignoreSwitch);
             cp->unref();
         }
         return;
@@ -580,7 +635,9 @@ void collectLeafPaths(SoNode* node, SoPath* path, float rank,
     if (node->isOfType(SoShape::getClassTypeId()) ||
         node->isOfType(SoLineSet::getClassTypeId()) ||
         node->isOfType(SoIndexedLineSet::getClassTypeId())) {
-        out.push_back({rank, new SoPath(*path)});
+        st.path = new SoPath(*path);
+        st.rank = rank;
+        out.push_back(std::move(st));
     }
 }
 
@@ -589,8 +646,6 @@ void collectLeafPaths(SoNode* node, SoPath* path, float rank,
 void VRAsyncRenderer::startExtraction(SoNode* root, const float headPos[3])
 {
     std::lock_guard<std::mutex> lock(extractMutex);
-    for (auto* p : extractQueue)
-        p->unref();
     extractQueue.clear();
     extractIdx = 0;
     extractFinished = false;
@@ -616,25 +671,24 @@ void VRAsyncRenderer::startExtraction(SoNode* root, const float headPos[3])
     }
     std::sort(items.begin(), items.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
-    std::vector<std::pair<float, SoPath*>> units;
+    std::vector<ExtractUnit> units;
     for (auto& it : items) {
         SoPath* p = new SoPath();
         p->setHead(root);
         p->append(it.second);
-        collectLeafPaths(it.second, p, it.first, units);
+        collectLeafPaths(it.second, p, it.first, ExtractUnit{}, units, false);
         p->unref();
     }
-    qWarning("VRAsyncRenderer: collected %zu leaf paths", units.size());
     std::stable_sort(units.begin(), units.end(),
-                     [](const auto& a, const auto& b) { return a.first < b.first; });
+                     [](const auto& a, const auto& b) { return a.rank < b.rank; });
     for (auto& u : units)
-        extractQueue.push_back(u.second);
+        extractQueue.push_back(std::move(u));
     // resolve document-object labels here on the main thread (the resolver calls
     // GUI APIs); the extractor thread only looks them up by leaf node
     if (labelResolver) {
         std::lock_guard<std::mutex> idLock(idMutex);
-        for (auto* p : extractQueue)
-            leafLabels[p->getTail()] = labelResolver(p);
+        for (auto& u : extractQueue)
+            leafLabels[u.path->getTail()] = labelResolver(u.path);
     }
     qWarning("VRAsyncRenderer: extraction queued %zu geometry leaves", extractQueue.size());
     if (!extractor.joinable())
@@ -646,7 +700,7 @@ void VRAsyncRenderer::extractorLoop()
 {
     size_t logged = 0;
     for (;;) {
-        SoPath* path = nullptr;
+        ExtractUnit unit;
         {
             std::unique_lock<std::mutex> lock(extractMutex);
             extractCv.wait(lock, [this] {
@@ -654,12 +708,12 @@ void VRAsyncRenderer::extractorLoop()
             });
             if (extractStop)
                 return;
-            path = extractQueue[extractIdx++];
+            unit = std::move(extractQueue[extractIdx++]);
             if (extractIdx >= extractQueue.size())
                 extractFinished = true;
         }
         Batch b;
-        extractBatchPath(path, b);
+        extractBatchPath(unit.path, unit.mat, unit.matBinding, unit.baseColor, b);
         if (b.vertexCount > 0 || b.tvertexCount > 0 || b.lineVertexCount > 0) {
             std::lock_guard<std::mutex> lock(batchMutex);
             pendingChunks.push_back(std::move(b));
@@ -677,6 +731,130 @@ bool VRAsyncRenderer::extractionDone()
 {
     std::lock_guard<std::mutex> lock(extractMutex);
     return extractFinished;
+}
+
+int VRAsyncRenderer::addMenuScene(SoNode* node)
+{
+    std::lock_guard<std::mutex> lock(menuMutex);
+    for (size_t i = 0; i < menuScenes.size(); i++) {
+        if (menuScenes[i] == node)
+            return static_cast<int>(i);
+    }
+    if (menuScenes.size() >= 4)
+        return -1;
+    menuScenes.push_back(node);
+    menuDirty = true;
+    return static_cast<int>(menuScenes.size()) - 1;
+}
+
+bool VRAsyncRenderer::hasMenuScene(SoNode* node)
+{
+    std::lock_guard<std::mutex> lock(menuMutex);
+    for (auto* s : menuScenes) {
+        if (s == node)
+            return true;
+    }
+    return false;
+}
+
+bool VRAsyncRenderer::extractMenusIfDirty()
+{
+    std::vector<SoNode*> scenes;
+    {
+        std::lock_guard<std::mutex> lock(menuMutex);
+        if (!menuDirty)
+            return false;
+        menuDirty = false;
+        scenes = menuScenes;
+    }
+    // menus are small: extract whole subtrees on the main thread (the label
+    // resolver is main-thread only). Per-path extraction would miss sibling state
+    // nodes (SoCoordinate3 next to the SoFaceSet quads), so traverse the whole
+    // subtree; switch children are forced visible during extraction (main thread,
+    // so no race) -- visibility is applied per frame at draw time anyway
+    std::vector<Batch> chunks;
+    for (auto* scene : scenes) {
+        Batch b;
+        if (scene) {
+            std::vector<SoSwitch*> switches;
+            std::function<void(SoNode*)> findSwitches = [&](SoNode* n) {
+                if (auto* sw = dynamic_cast<SoSwitch*>(n)) {
+                    switches.push_back(sw);
+                    return;
+                }
+                if (auto* g = dynamic_cast<SoGroup*>(n)) {
+                    for (int i = 0; i < g->getNumChildren(); i++)
+                        findSwitches(g->getChild(i));
+                }
+            };
+            findSwitches(scene);
+            std::vector<int> oldWhich;
+            for (auto* sw : switches) {
+                oldWhich.push_back(sw->whichChild.getValue());
+                sw->whichChild = SO_SWITCH_ALL;
+            }
+            // the menu's location SoTransform must NOT be baked into the vertices:
+            // the pose is applied per frame at draw time (uWorld = menuPose)
+            std::vector<SoTransform*> locs;
+            std::vector<std::pair<SbVec3f, SbRotation>> oldLoc;
+            for (auto* sw : switches) {
+                if (auto* g = dynamic_cast<SoGroup*>(sw)) {
+                    for (int i = 0; i < g->getNumChildren(); i++) {
+                        if (auto* tr = dynamic_cast<SoTransform*>(g->getChild(i))) {
+                            locs.push_back(tr);
+                            oldLoc.push_back({tr->translation.getValue(), tr->rotation.getValue()});
+                            tr->translation.setValue(SbVec3f(0.f, 0.f, 0.f));
+                            tr->rotation.setValue(SbRotation(0.f, 0.f, 0.f, 1.f));
+                        }
+                    }
+                }
+            }
+            extractBatch(scene, b);
+            for (size_t i = 0; i < switches.size(); i++)
+                switches[i]->whichChild = oldWhich[i];
+            for (size_t i = 0; i < locs.size(); i++) {
+                locs[i]->translation.setValue(oldLoc[i].first);
+                locs[i]->rotation.setValue(oldLoc[i].second);
+            }
+        }
+        chunks.push_back(std::move(b));
+    }
+    {
+        std::lock_guard<std::mutex> lock(batchMutex);
+        pendingMenuChunks = std::move(chunks);
+        hasMenuBatch = true;
+    }
+    return true;
+}
+
+void VRAsyncRenderer::extractHelpers()
+{
+    // helpers are tiny and mutated continuously from Python (working plane,
+    // polyline preview), so re-extract every frame; SoSwitch visibility is
+    // respected as-is -- unlike menus there is no per-frame pose/visibility
+    if (!helperScene)
+        return;
+    Batch b;
+    extractBatch(helperScene, b);
+    std::lock_guard<std::mutex> lock(batchMutex);
+    pendingHelpers = std::move(b);
+    hasHelpers = true;
+}
+
+void VRAsyncRenderer::setMenuPose(int index, const float m[16])
+{
+    if (index < 0 || index >= 4)
+        return;
+    std::lock_guard<std::mutex> lock(batchMutex);
+    memcpy(menuPoseM[index], m, 16 * sizeof(float));
+}
+
+void VRAsyncRenderer::setMenuVisible(int index, bool visible)
+{
+    if (index < 0 || index >= 4)
+        return;
+    std::lock_guard<std::mutex> lock(batchMutex);
+    menuVisible[index] = visible;
 }
 
 bool VRAsyncRenderer::loadControllerModel(const char* path)
@@ -817,6 +995,12 @@ void VRAsyncRenderer::run()
     GLuint vboRayAttrs = 0, vboRayIds = 0, vaoRay = 0;
     GLuint vboCtrlAttrs = 0, vboCtrlIds = 0, vaoCtrl = 0;
     GLuint vboCtrlLineAttrs = 0, vboCtrlLineIds = 0, vaoCtrlLines = 0;
+    // VR menus: one VAO pair per registered menu scenegraph (max 4)
+    GLuint vboMenuAttrs[4] = {}, vboMenuIds[4] = {}, vaoMenu[4] = {};
+    GLuint vboMenuLineAttrs[4] = {}, vboMenuLineIds[4] = {}, vaoMenuLines[4] = {};
+    // stage-space helpers (working plane, previews): one VAO pair, re-uploaded per frame
+    GLuint vboHelperAttrs = 0, vboHelperIds = 0, vaoHelper = 0;
+    GLuint vboHelperLineAttrs = 0, vboHelperLineIds = 0, vaoHelperLines = 0;
     gl.glGenVertexArrays(1, &vao);
     gl.glGenBuffers(1, &vboAttrs);
     gl.glGenBuffers(1, &vboIds);
@@ -835,6 +1019,72 @@ void VRAsyncRenderer::run()
     gl.glGenVertexArrays(1, &vaoCtrlLines);
     gl.glGenBuffers(1, &vboCtrlLineAttrs);
     gl.glGenBuffers(1, &vboCtrlLineIds);
+    for (int mi = 0; mi < 4; mi++) {
+        const GLsizei mstride = 10 * sizeof(float);
+        gl.glGenVertexArrays(1, &vaoMenu[mi]);
+        gl.glGenBuffers(1, &vboMenuAttrs[mi]);
+        gl.glGenBuffers(1, &vboMenuIds[mi]);
+        gl.glBindVertexArray(vaoMenu[mi]);
+        gl.glBindBuffer(GL_ARRAY_BUFFER, vboMenuAttrs[mi]);
+        gl.glEnableVertexAttribArray(0);
+        gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, mstride, reinterpret_cast<void*>(0));
+        gl.glEnableVertexAttribArray(1);
+        gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, mstride, reinterpret_cast<void*>(3 * sizeof(float)));
+        gl.glEnableVertexAttribArray(2);
+        gl.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, mstride, reinterpret_cast<void*>(6 * sizeof(float)));
+        gl.glBindBuffer(GL_ARRAY_BUFFER, vboMenuIds[mi]);
+        gl.glEnableVertexAttribArray(3);
+        gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
+        gl.glBindVertexArray(0);
+        gl.glGenVertexArrays(1, &vaoMenuLines[mi]);
+        gl.glGenBuffers(1, &vboMenuLineAttrs[mi]);
+        gl.glGenBuffers(1, &vboMenuLineIds[mi]);
+        gl.glBindVertexArray(vaoMenuLines[mi]);
+        gl.glBindBuffer(GL_ARRAY_BUFFER, vboMenuLineAttrs[mi]);
+        gl.glEnableVertexAttribArray(0);
+        gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, mstride, reinterpret_cast<void*>(0));
+        gl.glEnableVertexAttribArray(1);
+        gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, mstride, reinterpret_cast<void*>(3 * sizeof(float)));
+        gl.glEnableVertexAttribArray(2);
+        gl.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, mstride, reinterpret_cast<void*>(6 * sizeof(float)));
+        gl.glBindBuffer(GL_ARRAY_BUFFER, vboMenuLineIds[mi]);
+        gl.glEnableVertexAttribArray(3);
+        gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
+        gl.glBindVertexArray(0);
+    }
+    {
+        const GLsizei mstride = 10 * sizeof(float);
+        gl.glGenVertexArrays(1, &vaoHelper);
+        gl.glGenBuffers(1, &vboHelperAttrs);
+        gl.glGenBuffers(1, &vboHelperIds);
+        gl.glBindVertexArray(vaoHelper);
+        gl.glBindBuffer(GL_ARRAY_BUFFER, vboHelperAttrs);
+        gl.glEnableVertexAttribArray(0);
+        gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, mstride, reinterpret_cast<void*>(0));
+        gl.glEnableVertexAttribArray(1);
+        gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, mstride, reinterpret_cast<void*>(3 * sizeof(float)));
+        gl.glEnableVertexAttribArray(2);
+        gl.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, mstride, reinterpret_cast<void*>(6 * sizeof(float)));
+        gl.glBindBuffer(GL_ARRAY_BUFFER, vboHelperIds);
+        gl.glEnableVertexAttribArray(3);
+        gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
+        gl.glBindVertexArray(0);
+        gl.glGenVertexArrays(1, &vaoHelperLines);
+        gl.glGenBuffers(1, &vboHelperLineAttrs);
+        gl.glGenBuffers(1, &vboHelperLineIds);
+        gl.glBindVertexArray(vaoHelperLines);
+        gl.glBindBuffer(GL_ARRAY_BUFFER, vboHelperLineAttrs);
+        gl.glEnableVertexAttribArray(0);
+        gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, mstride, reinterpret_cast<void*>(0));
+        gl.glEnableVertexAttribArray(1);
+        gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, mstride, reinterpret_cast<void*>(3 * sizeof(float)));
+        gl.glEnableVertexAttribArray(2);
+        gl.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, mstride, reinterpret_cast<void*>(6 * sizeof(float)));
+        gl.glBindBuffer(GL_ARRAY_BUFFER, vboHelperLineIds);
+        gl.glEnableVertexAttribArray(3);
+        gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
+        gl.glBindVertexArray(0);
+    }
     // Color target is a texture created on the XR (main) context: textures are shared
     // between contexts of a share group, renderbuffer-attached FBOs are not portable.
     // Depth stays worker-local.
@@ -1002,6 +1252,10 @@ void VRAsyncRenderer::run()
     Batch ctrlLocal;
     bool ctrlUploaded = false;
     bool ctrlGpuUploaded = false;
+    std::vector<Batch> menuLocal;      // one batch per registered menu scenegraph
+    bool menuGpuUploaded = false;
+    Batch helperLocal;               // one batch for the stage-space helpers
+    bool helperGpuUploaded = false;
     uint32_t curPickId = 0;
     float curPickPoint[3] = {};
     float curPickNormal[3] = {};
@@ -1038,6 +1292,18 @@ void VRAsyncRenderer::run()
                 ctrlLocal = ctrlBatch;
                 ctrlUploaded = true;
             }
+            if (hasMenuBatch) {
+                menuLocal = std::move(pendingMenuChunks);
+                pendingMenuChunks.clear();
+                hasMenuBatch = false;
+                menuGpuUploaded = false;
+            }
+            if (hasHelpers) {
+                helperLocal = std::move(pendingHelpers);
+                pendingHelpers = Batch{};
+                hasHelpers = false;
+                helperGpuUploaded = false;
+            }
         }
         gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         appendBuffer(vboAttrs, capAttrs, 10 * sizeof(float), uploadedVerts, local.vertexCount, local.verts.data());
@@ -1071,6 +1337,92 @@ void VRAsyncRenderer::run()
                                 ctrlLocal.lineIds.data(), GL_STATIC_DRAW);
             }
             ctrlGpuUploaded = true;
+        }
+        // menu batches are small: re-upload whole buffers on change
+        if (!menuGpuUploaded) {
+            for (size_t mi = 0; mi < menuLocal.size() && mi < 4; mi++) {
+                const Batch& mb = menuLocal[mi];
+                gl.glBindBuffer(GL_ARRAY_BUFFER, vboMenuAttrs[mi]);
+                gl.glBufferData(GL_ARRAY_BUFFER,
+                                static_cast<GLsizeiptr>(mb.verts.size() * sizeof(float)) + mb.tverts.size() * sizeof(float),
+                                nullptr, GL_STATIC_DRAW);
+                // opaque and transparent parts are stored separately; upload opaque
+                // into the main menu buffer (transparent menu faces are rare)
+                if (mb.verts.size() > 0) {
+                    gl.glBufferSubData(GL_ARRAY_BUFFER, 0,
+                                       static_cast<GLsizeiptr>(mb.verts.size() * sizeof(float)),
+                                       mb.verts.data());
+                }
+                gl.glBindBuffer(GL_ARRAY_BUFFER, vboMenuIds[mi]);
+                gl.glBufferData(GL_ARRAY_BUFFER,
+                                static_cast<GLsizeiptr>((mb.ids.size() + mb.tids.size()) * sizeof(uint32_t)),
+                                nullptr, GL_STATIC_DRAW);
+                if (mb.ids.size() > 0) {
+                    gl.glBufferSubData(GL_ARRAY_BUFFER, 0,
+                                       static_cast<GLsizeiptr>(mb.ids.size() * sizeof(uint32_t)),
+                                       mb.ids.data());
+                }
+                if (mb.tverts.size() > 0) {
+                    gl.glBindBuffer(GL_ARRAY_BUFFER, vboMenuAttrs[mi]);
+                    gl.glBufferSubData(GL_ARRAY_BUFFER,
+                                       static_cast<GLsizeiptr>(mb.verts.size() * sizeof(float)),
+                                       static_cast<GLsizeiptr>(mb.tverts.size() * sizeof(float)),
+                                       mb.tverts.data());
+                    gl.glBindBuffer(GL_ARRAY_BUFFER, vboMenuIds[mi]);
+                    gl.glBufferSubData(GL_ARRAY_BUFFER,
+                                       static_cast<GLsizeiptr>(mb.ids.size() * sizeof(uint32_t)),
+                                       static_cast<GLsizeiptr>(mb.tids.size() * sizeof(uint32_t)),
+                                       mb.tids.data());
+                }
+                gl.glBindBuffer(GL_ARRAY_BUFFER, vboMenuLineAttrs[mi]);
+                gl.glBufferData(GL_ARRAY_BUFFER,
+                                static_cast<GLsizeiptr>(mb.lineVerts.size() * sizeof(float)),
+                                mb.lineVerts.data(), GL_STATIC_DRAW);
+                gl.glBindBuffer(GL_ARRAY_BUFFER, vboMenuLineIds[mi]);
+                gl.glBufferData(GL_ARRAY_BUFFER,
+                                static_cast<GLsizeiptr>(mb.lineIds.size() * sizeof(uint32_t)),
+                                mb.lineIds.data(), GL_STATIC_DRAW);
+            }
+            menuGpuUploaded = true;
+        }
+        // helpers change every frame: re-upload the whole (tiny) buffers
+        if (!helperGpuUploaded) {
+            const Batch& hb = helperLocal;
+            gl.glBindBuffer(GL_ARRAY_BUFFER, vboHelperAttrs);
+            gl.glBufferData(GL_ARRAY_BUFFER,
+                            static_cast<GLsizeiptr>((hb.verts.size() + hb.tverts.size()) * sizeof(float)),
+                            nullptr, GL_DYNAMIC_DRAW);
+            if (hb.verts.size() > 0)
+                gl.glBufferSubData(GL_ARRAY_BUFFER, 0,
+                                   static_cast<GLsizeiptr>(hb.verts.size() * sizeof(float)),
+                                   hb.verts.data());
+            if (hb.tverts.size() > 0)
+                gl.glBufferSubData(GL_ARRAY_BUFFER,
+                                   static_cast<GLsizeiptr>(hb.verts.size() * sizeof(float)),
+                                   static_cast<GLsizeiptr>(hb.tverts.size() * sizeof(float)),
+                                   hb.tverts.data());
+            gl.glBindBuffer(GL_ARRAY_BUFFER, vboHelperIds);
+            gl.glBufferData(GL_ARRAY_BUFFER,
+                            static_cast<GLsizeiptr>((hb.ids.size() + hb.tids.size()) * sizeof(uint32_t)),
+                            nullptr, GL_DYNAMIC_DRAW);
+            if (hb.ids.size() > 0)
+                gl.glBufferSubData(GL_ARRAY_BUFFER, 0,
+                                   static_cast<GLsizeiptr>(hb.ids.size() * sizeof(uint32_t)),
+                                   hb.ids.data());
+            if (hb.tids.size() > 0)
+                gl.glBufferSubData(GL_ARRAY_BUFFER,
+                                   static_cast<GLsizeiptr>(hb.ids.size() * sizeof(uint32_t)),
+                                   static_cast<GLsizeiptr>(hb.tids.size() * sizeof(uint32_t)),
+                                   hb.tids.data());
+            gl.glBindBuffer(GL_ARRAY_BUFFER, vboHelperLineAttrs);
+            gl.glBufferData(GL_ARRAY_BUFFER,
+                            static_cast<GLsizeiptr>(hb.lineVerts.size() * sizeof(float)),
+                            hb.lineVerts.data(), GL_DYNAMIC_DRAW);
+            gl.glBindBuffer(GL_ARRAY_BUFFER, vboHelperLineIds);
+            gl.glBufferData(GL_ARRAY_BUFFER,
+                            static_cast<GLsizeiptr>(hb.lineIds.size() * sizeof(uint32_t)),
+                            hb.lineIds.data(), GL_DYNAMIC_DRAW);
+            helperGpuUploaded = true;
         }
         gl.glEnable(GL_DEPTH_TEST);
         gl.glEnable(GL_CULL_FACE);
@@ -1281,23 +1633,36 @@ void VRAsyncRenderer::run()
                 for (int h = 0; h < 2; h++) {
                     float o[3], d[3], len;
                     bool visible;
+                    float hit[3];
+                    bool hitValid;
                     {
                         std::lock_guard<std::mutex> lock(batchMutex);
                         memcpy(o, rayOrigin[h], sizeof(o));
                         memcpy(d, rayDir[h], sizeof(d));
                         len = rayLen[h];
                         visible = rayVisible[h];
+                        memcpy(hit, rayHit[h], sizeof(hit));
+                        hitValid = rayHitValid[h];
                     }
                     if (len <= 0.f || !visible) {
                         continue;
                     }
-                    // the pick ray is clipped at the intersection point; on a line hit
-                    // it ends on the line itself (visually the ray deflects onto it)
+                    // the ray is clipped at the intersection point: the GPU scene pick
+                    // for the right hand, the main-thread menu pick (rayHit) for the
+                    // left hand; on a line hit the ray ends on the line itself
                     float ex, ey, ez;
+                    bool clipped = false;
                     if (h == 1 && curPickId != 0) {
                         ex = curPickPoint[0];
                         ey = curPickPoint[1];
                         ez = curPickPoint[2];
+                        clipped = true;
+                    }
+                    else if (hitValid) {
+                        ex = hit[0];
+                        ey = hit[1];
+                        ez = hit[2];
+                        clipped = true;
                     }
                     else {
                         ex = o[0] + d[0] * len;
@@ -1319,6 +1684,14 @@ void VRAsyncRenderer::run()
                     gl.glBindVertexArray(vaoRay);
                     gl.glDrawArrays(GL_LINES, 0, 2);
                     gl.glBindVertexArray(0);
+                    if (clipped) {
+                        float tm[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, ex, ey, ez, 1};
+                        gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, tm);
+                        gl.glBindVertexArray(vaoMarker);
+                        gl.glDrawArrays(GL_TRIANGLES, 0, markerVertCount);
+                        gl.glBindVertexArray(0);
+                        gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, ident);
+                    }
                 }
                 gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
             }
@@ -1345,14 +1718,60 @@ void VRAsyncRenderer::run()
                 }
                 gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
             }
-            // pick-hit marker sphere at the intersection point (stage space)
-            if (curPickId != 0) {
-                float tm[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0,
-                                curPickPoint[0], curPickPoint[1], curPickPoint[2], 1};
-                gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, tm);
-                gl.glBindVertexArray(vaoMarker);
-                gl.glDrawArrays(GL_TRIANGLES, 0, markerVertCount);
+            // VR menus: posed quads in stage space, drawn last and unculled
+            // (menu widgets are single-sided quads)
+            if (menuGpuUploaded) {
+                for (size_t mi = 0; mi < menuLocal.size() && mi < 4; mi++) {
+                    bool vis;
+                    float pm[16];
+                    {
+                        std::lock_guard<std::mutex> lock(batchMutex);
+                        vis = menuVisible[mi];
+                        memcpy(pm, menuPoseM[mi], sizeof(pm));
+                    }
+                    const Batch& mb = menuLocal[mi];
+                    const size_t totalVerts = mb.vertexCount + mb.tvertexCount;
+                    if (!vis || totalVerts == 0)
+                        continue;
+                    gl.glDisable(GL_CULL_FACE);
+                    gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, pm);
+                    gl.glBindVertexArray(vaoMenu[mi]);
+                    gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(totalVerts));
+                    gl.glBindVertexArray(0);
+                    if (mb.lineVertexCount > 0) {
+                        gl.glBindVertexArray(vaoMenuLines[mi]);
+                        gl.glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(mb.lineVertexCount));
+                        gl.glBindVertexArray(0);
+                    }
+                    gl.glEnable(GL_CULL_FACE);
+                    gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
+                }
+            }
+            // stage-space helpers (working plane, line preview): identity world,
+            // transparent faces (the working plane) drawn blended after the opaque
+            if (helperGpuUploaded && (helperLocal.vertexCount + helperLocal.tvertexCount) > 0) {
+                float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+                gl.glDisable(GL_CULL_FACE);
+                gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, ident);
+                gl.glBindVertexArray(vaoHelper);
+                if (helperLocal.vertexCount > 0)
+                    gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(helperLocal.vertexCount));
+                if (helperLocal.tvertexCount > 0) {
+                    gl.glEnable(GL_BLEND);
+                    gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                    gl.glDepthMask(GL_FALSE);
+                    gl.glDrawArrays(GL_TRIANGLES, static_cast<GLsizei>(helperLocal.vertexCount),
+                                   static_cast<GLsizei>(helperLocal.tvertexCount));
+                    gl.glDepthMask(GL_TRUE);
+                    gl.glDisable(GL_BLEND);
+                }
                 gl.glBindVertexArray(0);
+                if (helperLocal.lineVertexCount > 0) {
+                    gl.glBindVertexArray(vaoHelperLines);
+                    gl.glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(helperLocal.lineVertexCount));
+                    gl.glBindVertexArray(0);
+                }
+                gl.glEnable(GL_CULL_FACE);
                 gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
             }
             if (asyncDebug && eye == 0) {
@@ -1398,6 +1817,12 @@ void VRAsyncRenderer::run()
     gl.glDeleteBuffers(1, &vboCtrlLineAttrs);
     gl.glDeleteBuffers(1, &vboCtrlLineIds);
     gl.glDeleteVertexArrays(1, &vaoCtrlLines);
+    gl.glDeleteBuffers(1, &vboHelperAttrs);
+    gl.glDeleteBuffers(1, &vboHelperIds);
+    gl.glDeleteVertexArrays(1, &vaoHelper);
+    gl.glDeleteBuffers(1, &vboHelperLineAttrs);
+    gl.glDeleteBuffers(1, &vboHelperLineIds);
+    gl.glDeleteVertexArrays(1, &vaoHelperLines);
     gl.glDeleteBuffers(1, &vboMarkerAttrs);
     gl.glDeleteBuffers(1, &vboMarkerIds);
     gl.glDeleteVertexArrays(1, &vaoMarker);

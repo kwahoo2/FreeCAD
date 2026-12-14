@@ -19,6 +19,7 @@
 
 #include "VRSessionPy.h"
 #include "CoinXRWidget.h"
+#include "VRAsyncRenderer.h"
 #include "VRQtOverlay.h"
 #include "View3DInventorXRViewer.h"
 
@@ -154,6 +155,16 @@ void VRSessionPy::init_type()
         "\\n"
         "Root node of the VR GUI layer (menus, picking ray, labels) in the XR scene.\\n"
         "Mod/VR attaches its menu scenegraphs here. None when VR is off.");
+
+    add_varargs_method(
+        "menuContentChanged",
+        &VRSessionPy::menuContentChanged,
+        "menuContentChanged()\\n"
+        "--\\n"
+        "\\n"
+        "Notify the async VR renderer that a menu scenegraph changed (widget\\n"
+        "color/text/geometry); the menus are re-extracted on the next frame.\\n"
+        "No-op in the standard Coin renderer or when VR is off.");
 
     add_varargs_method(
         "pickRoot",
@@ -662,6 +673,15 @@ Py::Object VRSessionPy::overlayPick(const Py::Tuple& args)
     dict.setItem("uv", uv);
     dict.setItem("point", vec3ToTuple(point));
     return dict;
+}
+
+Py::Object VRSessionPy::menuContentChanged(const Py::Tuple&)
+{
+    CoinXRWidget* w = activeVrWidget();
+    if (w && w->asyncRendererPtr()) {
+        w->asyncRendererPtr()->menuContentChanged();
+    }
+    return Py::None();
 }
 
 Py::Object VRSessionPy::guiRoot(const Py::Tuple&)

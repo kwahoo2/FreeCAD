@@ -8,19 +8,44 @@
 
 Ported from the freecad-xr-workbench menuCoin.py. Widgets are pickable with
 the controller ray: buttonWidget/sliderWidget expose their shape as the
-picked "tail" node, sliders encode their value in the texture coordinate u.
+picked "tail" node; sliders derive their value from the picked point's
+position along the background quad (local X axis).
 """
 
 from pivy.coin import SoSeparator
 from pivy.coin import SoTransform, SoTranslation, SoScale
 from pivy.coin import SbVec3f, SbRotation
 from pivy.coin import SoSwitch, SoPickStyle, SO_SWITCH_NONE, SO_SWITCH_ALL
-from pivy.coin import SoCube, SoText3
+from pivy.coin import SoCoordinate3, SoFaceSet, SoText3
 from pivy.coin import SoBaseColor, SbColor
 from pivy.coin import SoDirectionalLight
 
 color_notsel = SbColor(0.5, 0.5, 0.5)
 color_select = SbColor(0, 1, 0)
+
+
+def make_quad(width, height):
+    """A flat quad in the local XY plane, centered at the origin (replaces SoCube
+    for menu widgets: cheaper to render and trivially extractable)."""
+    coords = SoCoordinate3()
+    coords.point.setValues(0, 4, [
+        SbVec3f(-0.5 * width, -0.5 * height, 0),
+        SbVec3f(0.5 * width, -0.5 * height, 0),
+        SbVec3f(0.5 * width, 0.5 * height, 0),
+        SbVec3f(-0.5 * width, 0.5 * height, 0),
+    ])
+    face = SoFaceSet()
+    face.numVertices.setValue(4)
+    return coords, face
+
+
+def set_quad_size(coords, width, height):
+    coords.point.setValues(0, 4, [
+        SbVec3f(-0.5 * width, -0.5 * height, 0),
+        SbVec3f(0.5 * width, -0.5 * height, 0),
+        SbVec3f(0.5 * width, 0.5 * height, 0),
+        SbVec3f(-0.5 * width, 0.5 * height, 0),
+    ])
 
 
 class buttonWidget:
@@ -34,10 +59,8 @@ class buttonWidget:
         self.button_color = SoBaseColor()
         self.button_color.rgb = color_notsel
         self.button_sep.addChild(self.button_color)
-        self.button_shape = SoCube()
-        self.button_shape.width.setValue(width)
-        self.button_shape.height.setValue(0.035)
-        self.button_shape.depth.setValue(0.01)
+        self.button_coords, self.button_shape = make_quad(width, 0.035)
+        self.button_sep.addChild(self.button_coords)
         self.button_sep.addChild(self.button_shape)
 
         # everything after this will be not pickable
@@ -85,11 +108,9 @@ class sliderWidget:
         self.back_color = SoBaseColor()
         self.back_color.rgb = SbColor(0.5, 0.5, 0.5)
         self.slider_sep.addChild(self.back_color)
-        self.back_shape = SoCube()
         self.slider_width = width
-        self.back_shape.width.setValue(self.slider_width)
-        self.back_shape.height.setValue(0.035)
-        self.back_shape.depth.setValue(0.01)
+        self.back_coords, self.back_shape = make_quad(self.slider_width, 0.035)
+        self.slider_sep.addChild(self.back_coords)
         self.slider_sep.addChild(self.back_shape)
 
         # everything after this will be not pickable
@@ -104,14 +125,12 @@ class sliderWidget:
         self.bar_rel_pos = SoTranslation()
         self.bar_rel_pos.translation.setValue(
             SbVec3f((value - 1) * 0.5 * self.slider_width, 0, 0.01))
-        self.bar_shape = SoCube()
-        self.bar_shape.width.setValue(self.slider_width * value)
-        self.bar_shape.height.setValue(0.025)
-        self.bar_shape.depth.setValue(0.01)
+        self.bar_coords, self.bar_shape = make_quad(self.slider_width * value, 0.025)
         bar_color = SoBaseColor()
         bar_color.rgb = SbColor(0, 1, 0)
         bar_sep.addChild(self.bar_rel_pos)
         bar_sep.addChild(bar_color)
+        bar_sep.addChild(self.bar_coords)
         bar_sep.addChild(self.bar_shape)
         self.slider_sep.addChild(bar_sep)
 
@@ -138,7 +157,7 @@ class sliderWidget:
         self.value = value
         self.bar_rel_pos.translation.setValue(
             SbVec3f((value - 1) * 0.5 * self.slider_width, 0, 0.01))
-        self.bar_shape.width.setValue(self.slider_width * value)
+        set_quad_size(self.bar_coords, self.slider_width * value, 0.025)
 
     def get_scenegraph(self):
         return self.slider_sep
@@ -186,9 +205,11 @@ class labelWidget:
 
 
 class coinMenu:
-    def __init__(self, visible=False):
+    def __init__(self, visible=False, name="VRMenu"):
         self.widget_list = []
         self.menu_sep = SoSeparator()
+        # named so the async renderer can find the menu scenegraphs under the GUI root
+        self.menu_sep.setName(name)
         self.menu_node = SoSwitch()
         if visible:
             self.menu_node.whichChild = SO_SWITCH_ALL
@@ -223,7 +244,19 @@ class coinMenu:
         else:
             return False
 
-    def find_picked_widget(self, tail, coords):
+    def _widget_local_point(self, widget, point):
+        """Hit point in the widget's local frame: undo the menu location transform
+        and the widget's relative location transform."""
+        p = SbVec3f(point[0], point[1], point[2])
+        loc_t = self.location.translation.getValue()
+        loc_r = self.location.rotation.getValue()
+        p = loc_r.inverse().multVec(p - loc_t)
+        rel_t = widget.relativ_loc.translation.getValue()
+        rel_r = widget.relativ_loc.rotation.getValue()
+        p = rel_r.inverse().multVec(p - rel_t)
+        return p
+
+    def find_picked_widget(self, tail, coords, point=None):
         widget = None
         for w in self.widget_list:
             if (w.get_widget_tail() == tail):
@@ -240,8 +273,15 @@ class coinMenu:
                             w.select(False)
             widget.select(True)
         elif isinstance(widget, sliderWidget):
-            # u texture value is used as slider value
-            widget.set_value(coords[0])
+            # slider value = hit position along the background quad's local X axis
+            # (SoRayPickAction reports no usable texture coords for SoFaceSet
+            # quads, so the value is derived from the picked point)
+            if point is not None:
+                lp = self._widget_local_point(widget, point)
+                u = (lp[0] + 0.5 * widget.slider_width) / widget.slider_width
+                widget.set_value(min(1.0, max(0.0, u)))
+            else:
+                widget.set_value(coords[0])
         return widget
 
     def select_widget_by_name(self, name, value=0):
@@ -271,7 +311,7 @@ class coinMenu:
 
 class mainCoinMenu(coinMenu):
     def __init__(self, visible=False):
-        super().__init__(visible)
+        super().__init__(visible, name="VRMenuMain")
 
         # buttons in radio group 1
         self.free_mov_button = buttonWidget("free_mov_button", "Free", 1)
@@ -369,7 +409,7 @@ class mainCoinMenu(coinMenu):
 
 class editCoinMenu(coinMenu):
     def __init__(self, visible=False):
-        super().__init__(visible)
+        super().__init__(visible, name="VRMenuEdit")
 
         self.del_obj_button = buttonWidget(
             "del_obj_button", "Delete object", 0, 0.2)

@@ -416,7 +416,7 @@ def _interact_select_mode(trig, just_pressed, just_released):
         # feature label is hidden
         _geo_prev.clean_feature_preview()  # hide the label
         if menu_picked:
-            widget = _edit_menu.find_picked_widget(tail, tex)
+            widget = _edit_menu.find_picked_widget(tail, tex, menu_point)
             process_edit_selection(widget)
         else:
             # after finishing the edit, the user has to select an object again

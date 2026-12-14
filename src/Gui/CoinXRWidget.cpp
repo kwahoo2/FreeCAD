@@ -492,6 +492,115 @@ void CoinXRWidget::renderXrFrame()
                     }
                     asyncRenderer->setControllerPose(i, m);
                 }
+                // VR menus rendered by the worker: register named children of the GUI
+                // root once, then feed per-frame visibility/pose read from the Coin
+                // graph (menu_sep -> SoSwitch -> SoTransform)
+                if (conMenuSep) {
+                    for (int ci = 0; ci < conMenuSep->getNumChildren(); ci++) {
+                        SoNode* child = conMenuSep->getChild(ci);
+                        const char* nm = child->getName().getString();
+                        if (!nm || strncmp(nm, "VRMenu", 6) != 0)
+                            continue;
+                        int idx = -1;
+                        for (auto& mn : asyncMenuNodes) {
+                            if (mn.first == child) {
+                                idx = mn.second;
+                                break;
+                            }
+                        }
+                        if (idx < 0) {
+                            idx = asyncRenderer->addMenuScene(child);
+                            if (idx >= 0)
+                                asyncMenuNodes.push_back({child, idx});
+                        }
+                        if (idx < 0)
+                            continue;
+                        bool vis = false;
+                        float pm[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+                        if (auto* sep = dynamic_cast<SoSeparator*>(child)) {
+                            for (int k = 0; k < sep->getNumChildren(); k++) {
+                                auto* sw = dynamic_cast<SoSwitch*>(sep->getChild(k));
+                                if (!sw)
+                                    continue;
+                                vis = sw->whichChild.getValue() == SO_SWITCH_ALL;
+                                for (int j = 0; j < sw->getNumChildren(); j++) {
+                                    if (auto* tr = dynamic_cast<SoTransform*>(sw->getChild(j))) {
+                                        // same layout as the controller pose above:
+                                        // rotation block + translation in column 3
+                                        // (SbMatrix operator* composes in reverse order,
+                                        // so t * m would rotate the translation)
+                                        SbMatrix m;
+                                        m.setRotate(tr->rotation.getValue());
+                                        const SbVec3f tv = tr->translation.getValue();
+                                        m[3][0] = tv[0];
+                                        m[3][1] = tv[1];
+                                        m[3][2] = tv[2];
+                                        for (int c = 0; c < 4; c++)
+                                            for (int r = 0; r < 4; r++)
+                                                pm[c * 4 + r] = m[c][r];
+                                    }
+                                }
+                            }
+                        }
+                        asyncRenderer->setMenuPose(idx, pm);
+                        asyncRenderer->setMenuVisible(idx, vis);
+                    }
+                    asyncRenderer->extractMenusIfDirty();
+                }
+                // stage-space helpers (working plane, line preview) are not part of the
+                // document scene; extract them per frame so the worker can draw them
+                asyncRenderer->setHelperScene(vrPickSep);
+                asyncRenderer->extractHelpers();
+                // primary-hand ray (menu interaction) mirrors the secondary-hand one
+                {
+                    const SbVec3f p = conTrans[0]->translation.getValue();
+                    const SbRotation r = conRotat[0]->rotation.getValue();
+                    SbVec3f d;
+                    r.multVec(SbVec3f(0.0f, 0.0f, -1.0f), d);
+                    const float o[3] = {p[0], p[1], p[2]};
+                    const float dv[3] = {d[0], d[1], d[2]};
+                    float trigger = 0.f;
+                    {
+                        std::lock_guard<std::mutex> lock(vrMutex);
+                        const auto it = vrSnapshot.controllers[0].analogActions.find("trigger");
+                        if (it != vrSnapshot.controllers[0].analogActions.end())
+                            trigger = it->second;
+                    }
+                    const bool trig = trigger >= 0.5f;
+                    asyncRenderer->setRay(0, o, dv, trig ? 10.0f : 0.0f);
+                    asyncRenderer->setRayVisible(0, trig);
+                    // the worker's id pass only covers the document scene; for the menu
+                    // ray the hit is found here on the main thread (same SoRayPickAction
+                    // the Python menu logic uses) so the worker can clip the ray and
+                    // draw the hit sphere at the menu. Only the menu scenegraphs are
+                    // picked -- the GUI root also holds the Coin picking ray (a line
+                    // lying exactly on the ray) and the controller models, which would
+                    // produce bogus hits at random distances along the ray
+                    float hit[3] = {0.f, 0.f, 0.f};
+                    bool hasHit = false;
+                    float bestDist = 0.f;
+                    if (trig && !asyncMenuNodes.empty()) {
+                        // one action per menu node: repeated apply() on a single
+                        // SoRayPickAction resets the previous result
+                        for (auto& mn : asyncMenuNodes) {
+                            SoRayPickAction pickAction(vpReg);
+                            pickAction.setRay(p, d, 0.01f, 10.0f);
+                            pickAction.apply(mn.first);
+                            if (const SoPickedPoint* pp = pickAction.getPickedPoint()) {
+                                const SbVec3f pt = pp->getPoint();
+                                const float dist = (pt - p).length();
+                                if (!hasHit || dist < bestDist) {
+                                    bestDist = dist;
+                                    hit[0] = pt[0];
+                                    hit[1] = pt[1];
+                                    hit[2] = pt[2];
+                                    hasHit = true;
+                                }
+                            }
+                        }
+                    }
+                    asyncRenderer->setRayHit(0, hit, hasHit);
+                }
                 if (asyncFrames == 0) {
                     // hand the scene to the extractor thread: it publishes geometry
                     // leaves progressively, so opening a big model does not freeze the UI
@@ -515,10 +624,16 @@ void CoinXRWidget::renderXrFrame()
                 glViewport(0, 0, static_cast<GLsizei>(m_nRenderWidth), static_cast<GLsizei>(m_nRenderHeight));
                 glEnable(GL_SCISSOR_TEST);
                 if (vrOverlay) {
+                    // the overlay projection is per-eye, so the GL viewport must be
+                    // the eye's half too (scissor alone would crop each eye's
+                    // full-width projection and the eyes would see different parts)
                     glScissor(0, 0, static_cast<int32_t>(m_nRenderWidth) / 2, static_cast<int32_t>(m_nRenderHeight));
+                    glViewport(0, 0, static_cast<GLsizei>(m_nRenderWidth) / 2, static_cast<GLsizei>(m_nRenderHeight));
                     vrOverlay->drawEye(camera[0]);
                     glScissor(static_cast<int32_t>(m_nRenderWidth) / 2, 0, static_cast<int32_t>(m_nRenderWidth) / 2, static_cast<int32_t>(m_nRenderHeight));
+                    glViewport(static_cast<GLsizei>(m_nRenderWidth) / 2, 0, static_cast<GLsizei>(m_nRenderWidth) / 2, static_cast<GLsizei>(m_nRenderHeight));
                     vrOverlay->drawEye(camera[1]);
+                    glViewport(0, 0, static_cast<GLsizei>(m_nRenderWidth), static_cast<GLsizei>(m_nRenderHeight));
                 }
                 glDisable(GL_SCISSOR_TEST);
             }

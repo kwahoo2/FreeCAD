@@ -218,6 +218,7 @@ private:
     int msaaSamples = 8;
     bool mirrorEnabled = true;
     class VRAsyncRenderer* asyncRenderer = nullptr;  // async-render PoC (VR_ASYNC_RENDER=1)
+    std::vector<std::pair<SoNode*, int>> asyncMenuNodes;  // menu scenegraph -> renderer menu index
     GLuint asyncTex{ 0 };      // shared color texture: worker renders into it, main blits from it
     GLuint fboAsyncRead{ 0 };  // main-context FBO with asyncTex attached (blit source)
     long asyncFrames = 0;                             // frames rendered so far in async mode
@@ -329,6 +330,7 @@ public:
     // GUI root separator (VR menus, ray visuals, labels) to be filled from Python
     // (Mod/VR) and exposed as Gui.VR.guiRoot(); nullptr when VR is off.
     SoSeparator* vrGuiRoot() { return xrSessionStarted ? conMenuSep : nullptr; }
+    class VRAsyncRenderer* asyncRendererPtr() { return asyncRenderer; }
     SoSeparator* vrPickRoot() { return xrSessionStarted ? vrPickSep : nullptr; }
     // show/hide the fallback cube controller gizmos (hidden when real controller
     // models are drawn from Python)

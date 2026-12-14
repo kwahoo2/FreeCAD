@@ -43,6 +43,9 @@ public:
     void setRay(int hand, const float origin[3], const float dir[3], float length);
     // visibility of the drawn ray only (picking still uses the full ray length)
     void setRayVisible(int hand, bool visible);
+    // main-thread pick result on the GUI helpers (menus): the worker clips the
+    // ray at this point and draws the hit sphere there
+    void setRayHit(int hand, const float point[3], bool valid);
     // controller model (Inventor .iv) extracted once, drawn per hand at ctrlPose;
     // pose is a stage-space matrix, column-major
     bool loadControllerModel(const char* path);
@@ -69,6 +72,22 @@ public:
     // immediately, so the GUI thread never blocks on scene traversal
     void startExtraction(SoNode* root, const float headPos[3]);
     bool extractionDone();
+
+    // VR menus: named scenegraphs under the GUI root are rendered by the worker as
+    // separate batches with a per-frame pose (stage space) and visibility; the
+    // Python side calls menuContentChanged() when widget colors/text change and the
+    // main thread re-extracts them on the next extractMenusIfDirty()
+    int addMenuScene(SoNode* node);   // returns the menu index
+    bool hasMenuScene(SoNode* node);
+    void menuContentChanged() { std::lock_guard<std::mutex> lock(menuMutex); menuDirty = true; }
+    bool extractMenusIfDirty();        // main thread, per frame
+    void setMenuPose(int index, const float m[16]);
+    void setMenuVisible(int index, bool visible);
+    // stage-space helper geometry (vrPickSep: working plane, line preview, labels),
+    // drawn by the worker with identity world; re-extracted every frame because the
+    // Python side mutates it continuously (switch visibility is respected)
+    void setHelperScene(SoNode* node) { helperScene = node; }
+    void extractHelpers();              // main thread, per frame
     // render the already-published batch again (no re-extraction)
     void renderPublished() { go.release(); }
     // main thread waits until the worker finished rendering the published batch
@@ -78,6 +97,17 @@ public:
     // number of extracted triangles/line vertices in the current batch (for tests)
     long currentTriangleCount();
     long currentLineVertexCount();
+
+    // one queued geometry leaf: an SoPath from the scene root plus the Coin
+    // state nodes (material/binding/base color) that precede it in traversal order
+    struct ExtractUnit {
+        SoPath* path = nullptr;  // owned (ref'd)
+        const SoNode* mat = nullptr;
+        const SoNode* matBinding = nullptr;
+        const SoNode* baseColor = nullptr;
+        float rank = 0.f;
+        ~ExtractUnit() { if (path) path->unref(); }
+    };
 
 protected:
     void run() override;
@@ -91,7 +121,10 @@ private:
     struct ExtractCbCtx;
     void setupExtractCallbacks(SoCallbackAction& action, ExtractCbCtx& ctx);
     void extractBatch(SoNode* root, Batch& batch);   // whole-subtree extraction
-    void extractBatchPath(SoPath* path, Batch& batch);  // single-leaf extraction via path
+    // single-leaf extraction via path; mat/matBinding/baseColor are the Coin
+    // state nodes seen before the leaf in traversal order (sibling state)
+    void extractBatchPath(SoPath* path, const SoNode* mat, const SoNode* matBinding,
+                          const SoNode* baseColor, Batch& batch);
 
     struct Batch {
         // vertex layout: pos3 + normal3 + color4 (rgba) = 10 floats, scene space
@@ -117,6 +150,8 @@ private:
     float rayDir[2][3] = {};
     float rayLen[2] = {0.f, 0.f};
     bool rayVisible[2] = {false, false};
+    float rayHit[2][3] = {};
+    bool rayHitValid[2] = {false, false};
     float ctrlPose[2][16] = {
         {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
         {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}
@@ -140,10 +175,23 @@ private:
     std::condition_variable extractCv;
     std::thread extractor;
     bool extractStop = false;
-    std::vector<SoPath*> extractQueue;  // owned (ref'd) paths to geometry leaves
+    std::vector<ExtractUnit> extractQueue;
     size_t extractIdx = 0;
     bool extractFinished = true;
     void extractorLoop();
+
+    // VR menu batches: one per registered menu scenegraph
+    std::mutex menuMutex;
+    std::vector<SoNode*> menuScenes;
+    bool menuDirty = true;
+    std::vector<Batch> pendingMenuChunks;  // under batchMutex, replaces on re-extract
+    bool hasMenuBatch = false;
+    float menuPoseM[4][16] = {};
+    bool menuVisible[4] = {};
+    // stage-space helpers (working plane etc.), re-extracted per frame
+    SoNode* helperScene = nullptr;
+    Batch pendingHelpers;             // under batchMutex, replaces on re-extract
+    bool hasHelpers = false;
 
     std::mutex idMutex;
     std::thread::id mainThreadId;  // label resolution uses GUI APIs, main thread only
