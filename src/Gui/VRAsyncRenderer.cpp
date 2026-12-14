@@ -643,12 +643,29 @@ void collectLeafPaths(SoNode* node, SoPath* path, float rank,
 
 }
 
-void VRAsyncRenderer::startExtraction(SoNode* root, const float headPos[3])
+void VRAsyncRenderer::startExtraction(SoNode* root, const float headPos[3], bool reset)
 {
     std::lock_guard<std::mutex> lock(extractMutex);
     extractQueue.clear();
     extractIdx = 0;
     extractFinished = false;
+    sceneDirty = false;
+    const uint64_t gen = ++extractGen;
+    {
+        std::lock_guard<std::mutex> block(batchMutex);
+        if (reset && renderedGen > 0) {
+            // double-buffered re-extraction: the worker keeps rendering the old
+            // batch (renderedGen) until this generation is fully extracted, then
+            // swaps -- no flicker while the scene is rebuilt
+            shadowActive = true;
+            shadowReady = false;
+            shadowGen = gen;
+        }
+        else {
+            shadowActive = false;
+            renderedGen = gen;  // first extraction: progressive load into `local`
+        }
+    }
     if (!root) {
         extractFinished = true;
         return;
@@ -681,8 +698,10 @@ void VRAsyncRenderer::startExtraction(SoNode* root, const float headPos[3])
     }
     std::stable_sort(units.begin(), units.end(),
                      [](const auto& a, const auto& b) { return a.rank < b.rank; });
-    for (auto& u : units)
+    for (auto& u : units) {
+        u.gen = gen;
         extractQueue.push_back(std::move(u));
+    }
     // resolve document-object labels here on the main thread (the resolver calls
     // GUI APIs); the extractor thread only looks them up by leaf node
     if (labelResolver) {
@@ -716,8 +735,20 @@ void VRAsyncRenderer::extractorLoop()
         extractBatchPath(unit.path, unit.mat, unit.matBinding, unit.baseColor, b);
         if (b.vertexCount > 0 || b.tvertexCount > 0 || b.lineVertexCount > 0) {
             std::lock_guard<std::mutex> lock(batchMutex);
-            pendingChunks.push_back(std::move(b));
+            pendingChunks.push_back({unit.gen, std::move(b)});
             hasPending = true;
+        }
+        bool finished;
+        {
+            std::lock_guard<std::mutex> lock(extractMutex);
+            finished = extractFinished;
+        }
+        if (finished) {
+            // the queue held only the current generation, so extractFinished means
+            // it is complete; the worker may swap the shadow batch in
+            std::lock_guard<std::mutex> lock(batchMutex);
+            if (shadowActive)
+                shadowReady = true;
         }
         if (extractIdx - logged >= 20 || extractFinished) {
             qWarning("VRAsyncRenderer: extraction progress %zu/%zu leaves (%zu tris so far)",
@@ -1244,6 +1275,7 @@ void VRAsyncRenderer::run()
     };
 
     Batch local;
+    Batch shadowBatch;               // re-extraction accumulates here until complete
     size_t uploadedVerts = 0;
     size_t uploadedTVerts = 0;
     size_t uploadedLineVerts = 0;
@@ -1270,23 +1302,45 @@ void VRAsyncRenderer::run()
         {
             std::lock_guard<std::mutex> lock(batchMutex);
             if (hasPending) {
-                std::vector<Batch> chunks;
+                std::vector<std::pair<uint64_t, Batch>> chunks;
                 chunks.swap(pendingChunks);
                 hasPending = false;
-                for (auto& ch : chunks) {
-                    local.verts.insert(local.verts.end(), ch.verts.begin(), ch.verts.end());
-                    local.ids.insert(local.ids.end(), ch.ids.begin(), ch.ids.end());
-                    local.vertexCount += ch.vertexCount;
-                    local.tverts.insert(local.tverts.end(), ch.tverts.begin(), ch.tverts.end());
-                    local.tids.insert(local.tids.end(), ch.tids.begin(), ch.tids.end());
-                    local.tvertexCount += ch.tvertexCount;
-                    local.lineVerts.insert(local.lineVerts.end(), ch.lineVerts.begin(), ch.lineVerts.end());
-                    local.lineIds.insert(local.lineIds.end(), ch.lineIds.begin(), ch.lineIds.end());
-                    local.lineVertexCount += ch.lineVertexCount;
+                auto appendTo = [](Batch& dst, const Batch& ch) {
+                    dst.verts.insert(dst.verts.end(), ch.verts.begin(), ch.verts.end());
+                    dst.ids.insert(dst.ids.end(), ch.ids.begin(), ch.ids.end());
+                    dst.vertexCount += ch.vertexCount;
+                    dst.tverts.insert(dst.tverts.end(), ch.tverts.begin(), ch.tverts.end());
+                    dst.tids.insert(dst.tids.end(), ch.tids.begin(), ch.tids.end());
+                    dst.tvertexCount += ch.tvertexCount;
+                    dst.lineVerts.insert(dst.lineVerts.end(), ch.lineVerts.begin(), ch.lineVerts.end());
+                    dst.lineIds.insert(dst.lineIds.end(), ch.lineIds.begin(), ch.lineIds.end());
+                    dst.lineVertexCount += ch.lineVertexCount;
+                };
+                for (auto& pc : chunks) {
+                    if (shadowActive && pc.first == shadowGen)
+                        appendTo(shadowBatch, pc.second);  // new generation
+                    else if (pc.first == renderedGen)
+                        appendTo(local, pc.second);         // current generation
+                    // else: stale chunk from an abandoned generation, drop it
                 }
-                currentTris = static_cast<long>(local.vertexCount / 3);
-                currentLineVerts = static_cast<long>(local.lineVertexCount);
-                idNormalsLocal = idNormals;
+                if (shadowReady && shadowActive && shadowGen > renderedGen) {
+                    // the new extraction is complete: swap atomically, so the old
+                    // geometry stays on screen until the new one is ready (no flicker)
+                    local = std::move(shadowBatch);
+                    shadowBatch = Batch{};
+                    renderedGen = shadowGen;
+                    shadowActive = false;
+                    shadowReady = false;
+                    uploadedVerts = 0;
+                    uploadedTVerts = 0;
+                    uploadedLineVerts = 0;
+                    idNormalsLocal = idNormals;
+                }
+                if (!shadowActive) {
+                    currentTris = static_cast<long>(local.vertexCount / 3);
+                    currentLineVerts = static_cast<long>(local.lineVertexCount);
+                    idNormalsLocal = idNormals;
+                }
             }
             if (hasCtrlBatch && !ctrlUploaded) {
                 ctrlLocal = ctrlBatch;
@@ -1456,7 +1510,9 @@ void VRAsyncRenderer::run()
             constexpr float kLinePickEpsMeters = 10.f / 1000.f;  // eps = 10 mm along the ray
             constexpr float kLinePickTolMeters = 10.f / 1000.f;  // lateral tolerance = 10 mm
             const float dl = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-            if (len > 0.f && dl > 1e-6f && local.vertexCount > 0) {
+            const bool helperTris = helperGpuUploaded &&
+                (helperLocal.vertexCount + helperLocal.tvertexCount) > 0;
+            if (len > 0.f && dl > 1e-6f && (local.vertexCount > 0 || helperTris)) {
                 const float inv = 1.f / dl;
                 const float dn[3] = {d[0] * inv, d[1] * inv, d[2] * inv};
                 float vp[16];
@@ -1478,6 +1534,16 @@ void VRAsyncRenderer::run()
                 gl.glBindVertexArray(vaoT);
                 gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(local.tvertexCount));
                 gl.glBindVertexArray(0);
+                // stage-space helpers (working plane, preview lines) sit at identity
+                // world, so the right-hand ray also clips at the working plane
+                if (helperTris) {
+                    float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+                    gl.glUniformMatrix4fv(idUWorld, 1, GL_FALSE, ident);
+                    gl.glBindVertexArray(vaoHelper);
+                    gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(helperLocal.vertexCount + helperLocal.tvertexCount));
+                    gl.glBindVertexArray(0);
+                    gl.glUniformMatrix4fv(idUWorld, 1, GL_FALSE, wm);
+                }
                 gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, &faceId);
                 gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &faceDepth);
                 gl.glUseProgram(0);
@@ -1489,17 +1555,19 @@ void VRAsyncRenderer::run()
                 GLuint lineId = 0;
                 float lineDist = 1e30f;
                 float linePoint[3] = {};  // closest point on the winning segment (stage space)
-                if (local.lineVertexCount > 0) {
-                    for (size_t k = 0; k + 1 < local.lineVertexCount; k += 2) {
-                        const float* A = &local.lineVerts[k * 10];
-                        const float* B = &local.lineVerts[(k + 1) * 10];
-                        // scene-space segment endpoints transformed by uWorld into stage space
-                        float ax = wm[0]*A[0] + wm[4]*A[1] + wm[8]*A[2] + wm[12];
-                        float ay = wm[1]*A[0] + wm[5]*A[1] + wm[9]*A[2] + wm[13];
-                        float az = wm[2]*A[0] + wm[6]*A[1] + wm[10]*A[2] + wm[14];
-                        float bx = wm[0]*B[0] + wm[4]*B[1] + wm[8]*B[2] + wm[12];
-                        float by = wm[1]*B[0] + wm[5]*B[1] + wm[9]*B[2] + wm[13];
-                        float bz = wm[2]*B[0] + wm[6]*B[1] + wm[10]*B[2] + wm[14];
+                // exact ray-to-segment distance; m transforms the segment endpoints
+                // into stage space (wm for the scene, identity for the helpers)
+                auto scanLines = [&](const std::vector<float>& lv, const std::vector<uint32_t>& li,
+                                     size_t count, const float* m) {
+                    for (size_t k = 0; k + 1 < count; k += 2) {
+                        const float* A = &lv[k * 10];
+                        const float* B = &lv[(k + 1) * 10];
+                        float ax = m[0]*A[0] + m[4]*A[1] + m[8]*A[2] + m[12];
+                        float ay = m[1]*A[0] + m[5]*A[1] + m[9]*A[2] + m[13];
+                        float az = m[2]*A[0] + m[6]*A[1] + m[10]*A[2] + m[14];
+                        float bx = m[0]*B[0] + m[4]*B[1] + m[8]*B[2] + m[12];
+                        float by = m[1]*B[0] + m[5]*B[1] + m[9]*B[2] + m[13];
+                        float bz = m[2]*B[0] + m[6]*B[1] + m[10]*B[2] + m[14];
                         const float ux = bx - ax, uy = by - ay, uz = bz - az;
                         const float wx = o[0] - ax, wy = o[1] - ay, wz = o[2] - az;
                         const float b = dn[0]*ux + dn[1]*uy + dn[2]*uz;
@@ -1519,12 +1587,18 @@ void VRAsyncRenderer::run()
                         const float dist = sqrtf(px*px + py*py + pz*pz);
                         if (dist <= kLinePickTolMeters && t < lineDist) {
                             lineDist = t;
-                            lineId = local.lineIds[k];
+                            lineId = li[k];
                             linePoint[0] = ax + s * ux;
                             linePoint[1] = ay + s * uy;
                             linePoint[2] = az + s * uz;
                         }
                     }
+                };
+                if (local.lineVertexCount > 0)
+                    scanLines(local.lineVerts, local.lineIds, local.lineVertexCount, wm);
+                if (helperGpuUploaded && helperLocal.lineVertexCount > 0) {
+                    float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+                    scanLines(helperLocal.lineVerts, helperLocal.lineIds, helperLocal.lineVertexCount, ident);
                 }
                 GLuint rid = 0;
                 float dist = 0.f;
@@ -1586,7 +1660,7 @@ void VRAsyncRenderer::run()
             // the id pass clears with (0,0,0,0) and unbinds the program; restore both
             gl.glClearColor(0.0f, 0.0f, 0.8f, 1.0f);
             gl.glUseProgram(prog);
-            gl.glUniform1ui(uHighlightId, curPickId);
+            gl.glUniform1ui(uHighlightId, highlightEnabled.load() ? curPickId : 0u);
         }
 
         const int halfW = width / 2;

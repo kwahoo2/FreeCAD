@@ -167,6 +167,25 @@ void VRSessionPy::init_type()
         "No-op in the standard Coin renderer or when VR is off.");
 
     add_varargs_method(
+        "sceneContentChanged",
+        &VRSessionPy::sceneContentChanged,
+        "sceneContentChanged()\\n"
+        "--\\n"
+        "\\n"
+        "Notify the async VR renderer that the document scene changed (objects\\n"
+        "added/removed/resized while VR is active); the scene is re-extracted\\n"
+        "on a later frame (throttled). No-op in the standard Coin renderer.");
+
+    add_varargs_method(
+        "setPickHighlightEnabled",
+        &VRSessionPy::setPickHighlightEnabled,
+        "setPickHighlightEnabled(enabled)\\n"
+        "--\\n"
+        "\\n"
+        "Enable/disable the preselection edge highlight of the GPU-picked object\\n"
+        "in the async VR renderer. No-op in the standard Coin renderer.");
+
+    add_varargs_method(
         "pickRoot",
         &VRSessionPy::pickRoot,
         "pickRoot() -> pivy.coin.SoSeparator or None\\n"
@@ -680,6 +699,28 @@ Py::Object VRSessionPy::menuContentChanged(const Py::Tuple&)
     CoinXRWidget* w = activeVrWidget();
     if (w && w->asyncRendererPtr()) {
         w->asyncRendererPtr()->menuContentChanged();
+    }
+    return Py::None();
+}
+
+Py::Object VRSessionPy::sceneContentChanged(const Py::Tuple&)
+{
+    CoinXRWidget* w = activeVrWidget();
+    if (w && w->asyncRendererPtr()) {
+        w->asyncRendererPtr()->sceneContentChanged();
+    }
+    return Py::None();
+}
+
+Py::Object VRSessionPy::setPickHighlightEnabled(const Py::Tuple& args)
+{
+    bool enabled = true;
+    if (args.size() > 0) {
+        enabled = Py::Object(args[0]).isTrue();
+    }
+    CoinXRWidget* w = activeVrWidget();
+    if (w && w->asyncRendererPtr()) {
+        w->asyncRendererPtr()->setHighlightEnabled(enabled);
     }
     return Py::None();
 }

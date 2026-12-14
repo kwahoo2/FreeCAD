@@ -73,6 +73,8 @@ public:
     Py::Object guiRoot(const Py::Tuple&);           // guiRoot() -> pivy SoSeparator for VR menus/GUI, or None
     Py::Object pickRoot(const Py::Tuple&);         // pickRoot() -> pivy SoSeparator under wSep (ray-pickable VR helpers), or None
     Py::Object menuContentChanged(const Py::Tuple&);  // mark VR menu scenegraphs for re-extraction (async renderer)
+    Py::Object sceneContentChanged(const Py::Tuple&); // mark the document scene for re-extraction (async renderer)
+    Py::Object setPickHighlightEnabled(const Py::Tuple&); // enable/disable the preselection highlight (async renderer)
     Py::Object setControllerGizmosVisible(const Py::Tuple&); // setControllerGizmosVisible(bool)
     Py::Object overlayDockNames(const Py::Tuple&);   // overlayDockNames() -> [str]
     Py::Object overlayAdd(const Py::Tuple&);         // overlayAdd(name) -> index

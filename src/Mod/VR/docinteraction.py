@@ -390,6 +390,7 @@ def add_cube(placement):
 
 
 def resize_cube(placement):
+    _notify_scene_changed()
     doc = App.ActiveDocument
     cube_name = 'Cube' + str(cube_cnt - 1)
     cube = doc.getObject(cube_name)
@@ -413,6 +414,7 @@ def resize_cube(placement):
 
 
 def select_object(con_plac, view, point_coords=None):
+    _notify_scene_changed()
     """con_plac: controller placement in document coordinates (App.Placement)."""
     doc = App.ActiveDocument
     ray_axis = con_plac.Rotation.multVec(App.Vector(0, 0, 1))
@@ -578,6 +580,7 @@ def get_selection_label():
 
 
 def drag_object(con_plac):
+    _notify_scene_changed()
     """con_plac: controller placement in document coordinates."""
     old_obj_plac = draggable_obj_plac_at_sel
     old_con_plac = con_plac_at_sel
@@ -752,8 +755,17 @@ def get_sel_vec():
     return None
 
 
+def _notify_scene_changed():
+    # async VR renderer: re-extract the document scene on a later frame
+    try:
+        Gui.VR.sceneContentChanged()
+    except Exception:
+        pass
+
+
 def recompute():
     App.ActiveDocument.recompute()
+    _notify_scene_changed()
 
 
 # adjusts points that are very close to be coplanar to be coplanar
@@ -804,12 +816,14 @@ def get_active_body():
 
 
 def toggle_active_body_visibility():
+    _notify_scene_changed()
     body = get_active_body()
     if body:
         body.ViewObject.Visibility = not body.ViewObject.Visibility
 
 
 def update_edit_transf(con_plac):
+    _notify_scene_changed()
     """con_plac: controller placement in document coordinates."""
     if not edit_sel_pnt:
         return
@@ -856,6 +870,7 @@ def update_edit_transf(con_plac):
 
 
 def set_start_edit(con_plac, view):
+    _notify_scene_changed()
     """con_plac: controller placement in document coordinates."""
     doc = App.ActiveDocument
     ray_axis = con_plac.Rotation.multVec(App.Vector(0, 0, 1))
@@ -950,6 +965,7 @@ def create_body(add_obj=False):
 
 
 def delete_sel_obj():
+    _notify_scene_changed()
     selection = Gui.Selection.getSelectionEx()
     if len(selection):
         obj = selection[0].Object

@@ -222,6 +222,8 @@ private:
     GLuint asyncTex{ 0 };      // shared color texture: worker renders into it, main blits from it
     GLuint fboAsyncRead{ 0 };  // main-context FBO with asyncTex attached (blit source)
     long asyncFrames = 0;                             // frames rendered so far in async mode
+    QElapsedTimer sceneReextractTimer;                // throttle for scene re-extraction
+    int lastSceneChildCount = -1;                     // detects added/removed document objects
     xr::Instance instance;
     xr::SystemId systemId;
     xr::Session session;

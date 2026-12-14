@@ -497,6 +497,25 @@ def _tick():
     global _prev_trig, _prev_pick_id
     if not Gui.VR.isActive():
         return
+    # document objects changed while VR is active (builders, dragging): tell the
+    # async renderer to re-extract the scene (add/change is also caught C++-side
+    # via the scene child count; this covers in-place edits like cube resizing)
+    doc = App.ActiveDocument
+    if doc is not None:
+        for o in doc.Objects:
+            if "Touched" in o.State:
+                try:
+                    Gui.VR.sceneContentChanged()
+                except Exception:
+                    pass
+                break
+    # the preselection highlight is noise while a builder mode uses the ray for
+    # placement (e.g. the cube being resized would light up under the ray)
+    try:
+        Gui.VR.setPickHighlightEnabled(
+            mode not in (InteractMode.LINE_BUILDER, InteractMode.CUBE_BUILDER))
+    except Exception:
+        pass
     state = Gui.VR.controllerState(SECONDARY_HAND)
     if state is None or not state["poseActive"]:
         return

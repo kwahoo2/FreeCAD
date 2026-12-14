@@ -613,7 +613,28 @@ void CoinXRWidget::renderXrFrame()
                         headPos[1] = 0.5f * (eyeViewStates[0].pose.position.y + eyeViewStates[1].pose.position.y);
                         headPos[2] = 0.5f * (eyeViewStates[0].pose.position.z + eyeViewStates[1].pose.position.z);
                     }
-                    asyncRenderer->startExtraction(scene, headPos);
+                    asyncRenderer->startExtraction(scene, headPos, true);
+                    lastSceneChildCount = scene && dynamic_cast<SoGroup*>(scene)
+                        ? dynamic_cast<SoGroup*>(scene)->getNumChildren() : 0;
+                    sceneReextractTimer.start();
+                }
+                else {
+                    // the document can change while VR is active (cube/line builders,
+                    // dragging): re-extract the scene, throttled so a continuously
+                    // resized object does not saturate the extractor thread
+                    const int childCount = scene && dynamic_cast<SoGroup*>(scene) ? dynamic_cast<SoGroup*>(scene)->getNumChildren() : 0;
+                    if ((asyncRenderer->sceneDirtyFlag() || childCount != lastSceneChildCount)
+                        && sceneReextractTimer.elapsed() >= 150) {
+                        sceneReextractTimer.restart();
+                        lastSceneChildCount = childCount;
+                        float headPos[3] = {0.f, 0.f, 0.f};
+                        if (eyeViewStates.size() >= 2) {
+                            headPos[0] = 0.5f * (eyeViewStates[0].pose.position.x + eyeViewStates[1].pose.position.x);
+                            headPos[1] = 0.5f * (eyeViewStates[0].pose.position.y + eyeViewStates[1].pose.position.y);
+                            headPos[2] = 0.5f * (eyeViewStates[0].pose.position.z + eyeViewStates[1].pose.position.z);
+                        }
+                        asyncRenderer->startExtraction(scene, headPos, true);
+                    }
                 }
                 asyncRenderer->renderPublished();
                 asyncRenderer->waitDone();

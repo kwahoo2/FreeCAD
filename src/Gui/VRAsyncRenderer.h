@@ -13,6 +13,7 @@
 #include <QSemaphore>
 #include <Inventor/SbViewportRegion.h>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -70,7 +71,15 @@ public:
     // first; a dedicated extractor thread then pulls leaves off the queue and
     // publishes each as a chunk the worker appends to the GPU buffers and renders
     // immediately, so the GUI thread never blocks on scene traversal
-    void startExtraction(SoNode* root, const float headPos[3]);
+    void startExtraction(SoNode* root, const float headPos[3], bool reset = false);
+    // document scene changed while VR is active (builders, drag): re-extract the
+    // whole scene on the next frame (throttled by the caller)
+    void sceneContentChanged() { std::lock_guard<std::mutex> lock(extractMutex); sceneDirty = true; }
+    bool sceneDirtyFlag() { std::lock_guard<std::mutex> lock(extractMutex); return sceneDirty; }
+    // preselection highlight (picked-id edge highlight); disabled while a builder
+    // mode is active, where the ray is used for placement, not selection
+    void setHighlightEnabled(bool e) { highlightEnabled = e; }
+    std::atomic<bool> highlightEnabled {true};
     bool extractionDone();
 
     // VR menus: named scenegraphs under the GUI root are rendered by the worker as
@@ -106,6 +115,7 @@ public:
         const SoNode* matBinding = nullptr;
         const SoNode* baseColor = nullptr;
         float rank = 0.f;
+        uint64_t gen = 0;        // extraction generation this unit belongs to
         ~ExtractUnit() { if (path) path->unref(); }
     };
 
@@ -164,8 +174,15 @@ private:
     float lastPickNormal[3] = {};
 
     std::mutex batchMutex;
-    std::vector<Batch> pendingChunks;  // newly extracted objects, appended by the worker
+    std::vector<std::pair<uint64_t, Batch>> pendingChunks;  // (generation, chunk)
     bool hasPending = false;
+    // re-extraction double buffer: while shadowActive, the worker keeps rendering
+    // the old batch (renderedGen) and accumulates the new generation separately;
+    // when the new extraction finishes the batches swap atomically (no flicker)
+    bool shadowActive = false;
+    bool shadowReady = false;
+    uint64_t shadowGen = 0;
+    uint64_t renderedGen = 0;
     long currentTris = 0;
     long currentLineVerts = 0;
 
@@ -178,6 +195,8 @@ private:
     std::vector<ExtractUnit> extractQueue;
     size_t extractIdx = 0;
     bool extractFinished = true;
+    uint64_t extractGen = 0;     // bumped on every startExtraction, tags queued units
+    bool sceneDirty = false;     // set via sceneContentChanged(), consumed by the caller
     void extractorLoop();
 
     // VR menu batches: one per registered menu scenegraph
