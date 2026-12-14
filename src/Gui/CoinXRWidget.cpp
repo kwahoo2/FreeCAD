@@ -548,9 +548,10 @@ void CoinXRWidget::renderXrFrame()
                     asyncRenderer->extractMenusIfDirty();
                 }
                 // stage-space helpers (working plane, line preview) are not part of the
-                // document scene; extract them per frame so the worker can draw them
+                // document scene; extract them every 2nd frame so the worker can draw them
                 asyncRenderer->setHelperScene(vrPickSep);
-                asyncRenderer->extractHelpers();
+                if (asyncFrames % 2 == 0)
+                    asyncRenderer->extractHelpers();
                 // primary-hand ray (menu interaction) mirrors the secondary-hand one
                 {
                     const SbVec3f p = conTrans[0]->translation.getValue();
@@ -624,6 +625,7 @@ void CoinXRWidget::renderXrFrame()
                     // resized object does not saturate the extractor thread
                     const int childCount = scene && dynamic_cast<SoGroup*>(scene) ? dynamic_cast<SoGroup*>(scene)->getNumChildren() : 0;
                     if ((asyncRenderer->sceneDirtyFlag() || childCount != lastSceneChildCount)
+                        && !asyncRenderer->sceneBusy()
                         && sceneReextractTimer.elapsed() >= 150) {
                         sceneReextractTimer.restart();
                         lastSceneChildCount = childCount;
@@ -1904,7 +1906,12 @@ bool CoinXRWidget::vrRayPick(const SbVec3f& origin, const SbVec3f& direction, Sb
     std::lock_guard<std::mutex> lock(vrMutex);
     SoRayPickAction pickAction(vpReg);
     pickAction.setRay(origin, direction, nearPlane, farPlane);
-    pickAction.apply(wSep);
+    {
+        // the scene contains selection roots with an unguarded per-action stack
+        // map; serialize with the extractor thread's actions (g_vrSceneActionMutex)
+        std::lock_guard<std::mutex> sceneLock(g_vrSceneActionMutex);
+        pickAction.apply(wSep);
+    }
     const SoPickedPoint* pickedPoint = pickAction.getPickedPoint();
     if (!pickedPoint) {
         return false;

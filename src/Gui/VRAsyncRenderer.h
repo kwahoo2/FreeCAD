@@ -15,6 +15,12 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+
+// SoFCSelectionRoot keeps a static per-action stack map without internal locking,
+// so all Coin actions that traverse the document scene (extractor thread's
+// SoCallbackAction, main thread's SoRayPickAction/SoGetBoundingBoxAction) must be
+// serialized against each other through this mutex
+inline std::mutex g_vrSceneActionMutex;
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -76,6 +82,10 @@ public:
     // whole scene on the next frame (throttled by the caller)
     void sceneContentChanged() { std::lock_guard<std::mutex> lock(extractMutex); sceneDirty = true; }
     bool sceneDirtyFlag() { std::lock_guard<std::mutex> lock(extractMutex); return sceneDirty; }
+    // true while a re-extraction is still accumulating its shadow batch; callers
+    // should not start a new re-extraction then (the dirty flag stays set and the
+    // extraction is retried after the swap)
+    bool sceneBusy() { std::lock_guard<std::mutex> lock(batchMutex); return shadowActive && !shadowReady; }
     // preselection highlight (picked-id edge highlight); disabled while a builder
     // mode is active, where the ray is used for placement, not selection
     void setHighlightEnabled(bool e) { highlightEnabled = e; }
@@ -211,6 +221,7 @@ private:
     SoNode* helperScene = nullptr;
     Batch pendingHelpers;             // under batchMutex, replaces on re-extract
     bool hasHelpers = false;
+    bool helpersWereEmpty = true;     // under batchMutex: skip no-op helper uploads
 
     std::mutex idMutex;
     std::thread::id mainThreadId;  // label resolution uses GUI APIs, main thread only

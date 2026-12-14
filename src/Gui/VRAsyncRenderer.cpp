@@ -674,13 +674,25 @@ void VRAsyncRenderer::startExtraction(SoNode* root, const float headPos[3], bool
     // area is queued first; leaf paths inherit their ancestor's rank
     std::vector<std::pair<float, SoNode*>> items;
     if (auto* g = dynamic_cast<SoGroup*>(root)) {
-        for (int i = 0; i < g->getNumChildren(); i++) {
-            SoNode* child = g->getChild(i);
-            SoGetBoundingBoxAction bboxAct(vpReg);
-            bboxAct.apply(child);
-            SbVec3f c = bboxAct.getBoundingBox().getCenter();
-            float dx = c[0] - headPos[0], dy = c[1] - headPos[1], dz = c[2] - headPos[2];
-            items.push_back({dx * dx + dy * dy + dz * dz, child});
+        if (!reset) {
+            // first extraction: rank top-level objects by bbox-center distance to the
+            // head so the visible area is queued first (progressive loading); skipped
+            // on re-extraction -- the bbox pass costs a full traversal on this thread
+            for (int i = 0; i < g->getNumChildren(); i++) {
+                SoNode* child = g->getChild(i);
+                SoGetBoundingBoxAction bboxAct(vpReg);
+                {
+                    std::lock_guard<std::mutex> sceneLock(g_vrSceneActionMutex);
+                    bboxAct.apply(child);
+                }
+                SbVec3f c = bboxAct.getBoundingBox().getCenter();
+                float dx = c[0] - headPos[0], dy = c[1] - headPos[1], dz = c[2] - headPos[2];
+                items.push_back({dx * dx + dy * dy + dz * dz, child});
+            }
+        }
+        else {
+            for (int i = 0; i < g->getNumChildren(); i++)
+                items.push_back({0.0f, g->getChild(i)});
         }
     }
     else {
@@ -732,7 +744,12 @@ void VRAsyncRenderer::extractorLoop()
                 extractFinished = true;
         }
         Batch b;
-        extractBatchPath(unit.path, unit.mat, unit.matBinding, unit.baseColor, b);
+        {
+            // serialize against main-thread actions on the same scene (selection
+            // roots keep an unguarded per-action stack map -- see g_vrSceneActionMutex)
+            std::lock_guard<std::mutex> sceneLock(g_vrSceneActionMutex);
+            extractBatchPath(unit.path, unit.mat, unit.matBinding, unit.baseColor, b);
+        }
         if (b.vertexCount > 0 || b.tvertexCount > 0 || b.lineVertexCount > 0) {
             std::lock_guard<std::mutex> lock(batchMutex);
             pendingChunks.push_back({unit.gen, std::move(b)});
@@ -861,13 +878,17 @@ bool VRAsyncRenderer::extractMenusIfDirty()
 void VRAsyncRenderer::extractHelpers()
 {
     // helpers are tiny and mutated continuously from Python (working plane,
-    // polyline preview), so re-extract every frame; SoSwitch visibility is
+    // polyline preview), so re-extract regularly; SoSwitch visibility is
     // respected as-is -- unlike menus there is no per-frame pose/visibility
     if (!helperScene)
         return;
     Batch b;
     extractBatch(helperScene, b);
     std::lock_guard<std::mutex> lock(batchMutex);
+    const bool empty = b.vertexCount == 0 && b.tvertexCount == 0 && b.lineVertexCount == 0;
+    if (empty && helpersWereEmpty)
+        return;  // idle: nothing new to upload/draw
+    helpersWereEmpty = empty;
     pendingHelpers = std::move(b);
     hasHelpers = true;
 }
@@ -1289,6 +1310,9 @@ void VRAsyncRenderer::run()
     Batch helperLocal;               // one batch for the stage-space helpers
     bool helperGpuUploaded = false;
     uint32_t curPickId = 0;
+    float prevPickRayO[3] = {1e30f, 1e30f, 1e30f};  // last ray the pick was computed for
+    float prevPickRayD[3] = {1e30f, 1e30f, 1e30f};
+    bool geomNew = false;                            // new chunks appended this frame
     float curPickPoint[3] = {};
     float curPickNormal[3] = {};
     float curPickDist = 0.f;
@@ -1341,6 +1365,8 @@ void VRAsyncRenderer::run()
                     currentLineVerts = static_cast<long>(local.lineVertexCount);
                     idNormalsLocal = idNormals;
                 }
+                if (!chunks.empty())
+                    geomNew = true;  // geometry changed: force a pick recompute
             }
             if (hasCtrlBatch && !ctrlUploaded) {
                 ctrlLocal = ctrlBatch;
@@ -1501,10 +1527,6 @@ void VRAsyncRenderer::run()
                 memcpy(d, rayDir[1], sizeof(d));
                 len = rayLen[1];
             }
-            curPickId = 0;
-            curPickPoint[0] = curPickPoint[1] = curPickPoint[2] = 0.f;
-            curPickNormal[0] = curPickNormal[1] = curPickNormal[2] = 0.f;
-            curPickDist = 0.f;
             // line-vs-face priority eps along the ray, and lateral pick tolerance,
             // both in meters (scene units)
             constexpr float kLinePickEpsMeters = 10.f / 1000.f;  // eps = 10 mm along the ray
@@ -1512,7 +1534,24 @@ void VRAsyncRenderer::run()
             const float dl = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
             const bool helperTris = helperGpuUploaded &&
                 (helperLocal.vertexCount + helperLocal.tvertexCount) > 0;
-            if (len > 0.f && dl > 1e-6f && (local.vertexCount > 0 || helperTris)) {
+            if (len <= 0.f) {
+                // trigger released: no pick
+                curPickId = 0;
+                curPickPoint[0] = curPickPoint[1] = curPickPoint[2] = 0.f;
+                curPickNormal[0] = curPickNormal[1] = curPickNormal[2] = 0.f;
+                curPickDist = 0.f;
+            }
+            // on huge models the pick is expensive (full-scene draw into the id buffer
+            // plus a CPU scan over all line segments), so recompute it only when the
+            // ray moved, the geometry changed, or every 3rd frame; otherwise the
+            // previous result is reused and costs nothing
+            const bool rayMoved = memcmp(o, prevPickRayO, sizeof(o)) != 0 ||
+                                  memcmp(d, prevPickRayD, sizeof(d)) != 0;
+            const bool doPick = len > 0.f && dl > 1e-6f && (local.vertexCount > 0 || helperTris) &&
+                                (rayMoved || geomNew || frameNo % 3 == 0);
+            if (doPick) {
+                memcpy(prevPickRayO, o, sizeof(o));
+                memcpy(prevPickRayD, d, sizeof(d));
                 const float inv = 1.f / dl;
                 const float dn[3] = {d[0] * inv, d[1] * inv, d[2] * inv};
                 float vp[16];
@@ -1651,6 +1690,7 @@ void VRAsyncRenderer::run()
                     }
                 }
             }
+            geomNew = false;
             {
                 std::lock_guard<std::mutex> lock(batchMutex);
                 lastPickId = curPickId;

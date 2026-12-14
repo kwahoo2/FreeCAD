@@ -497,18 +497,9 @@ def _tick():
     global _prev_trig, _prev_pick_id
     if not Gui.VR.isActive():
         return
-    # document objects changed while VR is active (builders, dragging): tell the
-    # async renderer to re-extract the scene (add/change is also caught C++-side
-    # via the scene child count; this covers in-place edits like cube resizing)
-    doc = App.ActiveDocument
-    if doc is not None:
-        for o in doc.Objects:
-            if "Touched" in o.State:
-                try:
-                    Gui.VR.sceneContentChanged()
-                except Exception:
-                    pass
-                break
+    # document changes are forwarded by the document observer (_SceneChangeObserver,
+    # registered in _start) plus the C++-side scene child count check; no per-tick
+    # scan of all document objects here -- too expensive on huge models
     # the preselection highlight is noise while a builder mode uses the ray for
     # placement (e.g. the cube being resized would light up under the ray)
     try:
@@ -579,8 +570,28 @@ def _tick():
 # --- session start/stop -----------------------------------------------------------
 
 
+class _SceneChangeObserver:
+    """Forwards document changes to the async renderer (scene re-extraction,
+    throttled C++-side). O(1) per change -- unlike scanning all document objects
+    on every tick, which is expensive on models with tens of thousands of objects."""
+    def _notify(self):
+        try:
+            Gui.VR.sceneContentChanged()
+        except Exception:
+            pass
+    def slotChangedObject(self, obj, prop):
+        self._notify()
+    def slotNewObject(self, obj):
+        self._notify()
+    def slotDeletedObject(self, obj):
+        self._notify()
+
+
+_doc_observer = None
+
+
 def _start():
-    global _ray, _geo_prev, _status_label, _tick_timer, _started, _gui_root, _prev_trig, _pick_root, _prev_pick_id
+    global _ray, _geo_prev, _status_label, _tick_timer, _started, _gui_root, _prev_trig, _pick_root, _prev_pick_id, _doc_observer
     if _started:
         return
     root = Gui.VR.guiRoot()
@@ -623,6 +634,8 @@ def _start():
     Gui.VR.addEventHandler(_on_trigger_released, event="trigger_released",
                            priority=INTERNAL_PRIORITY)
     locomotion.add_world_listener(_on_world_delta)
+    _doc_observer = _SceneChangeObserver()
+    App.addDocumentObserver(_doc_observer)
 
 
 def _on_world_delta(delta):
@@ -633,7 +646,7 @@ def _on_world_delta(delta):
 
 
 def _stop():
-    global _ray, _geo_prev, _status_label, _tick_timer, _started, _gui_root, _pick_root
+    global _ray, _geo_prev, _status_label, _tick_timer, _started, _gui_root, _pick_root, _doc_observer
     if not _started:
         return
     _started = False
@@ -642,6 +655,12 @@ def _stop():
     except ValueError:
         pass
     locomotion.remove_world_listener(_on_world_delta)
+    if _doc_observer is not None:
+        try:
+            App.removeDocumentObserver(_doc_observer)
+        except Exception:
+            pass
+        _doc_observer = None
     if _tick_timer is not None:
         _tick_timer.stop()
         _tick_timer = None
