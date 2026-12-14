@@ -315,9 +315,11 @@ void CoinXRWidget::createXrFramebuffers()
     glBindFramebuffer(GL_FRAMEBUFFER, fbo.id);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, fbo.depthBuffer);
 
-    // async-render PoC: worker thread renders the extracted triangle soup into the
-    // shared MSAA renderbuffers; enable with VR_ASYNC_RENDER=1
-    if (qEnvironmentVariableIsSet("VR_ASYNC_RENDER")) {
+    // Async renderer: the worker thread renders the extracted triangle soup into the
+    // shared MSAA renderbuffers. Enabled by default (the AppImage sets VR_ASYNC_RENDER=1
+    // in AppRun); set VR_ASYNC_RENDER=0 to disable.
+    const QByteArray vrAsyncEnv = qgetenv("VR_ASYNC_RENDER");
+    if (!vrAsyncEnv.isEmpty() && vrAsyncEnv != "0") {
         // Shared single-sample color texture: the worker renders into it (textures are
         // shared across contexts of a share group), the main thread blits it to the
         // swapchain via fboAsyncRead.
