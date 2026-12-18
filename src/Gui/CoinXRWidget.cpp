@@ -176,6 +176,13 @@ CoinXRWidget::~CoinXRWidget()
         glDeleteTextures(1, &asyncTex);
         asyncTex = 0;
     }
+    if (asyncDepthTex != 0) {
+        glDeleteTextures(1, &asyncDepthTex);
+        asyncDepthTex = 0;
+    }
+    for (SoPath* p : vrEditPaths)
+        p->unref();
+    vrEditPaths.clear();
     if (rboColorMsaa != 0) {
         glDeleteRenderbuffers(1, &rboColorMsaa);
         rboColorMsaa = 0;
@@ -328,9 +335,19 @@ void CoinXRWidget::createXrFramebuffers()
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        // Shared depth-stencil texture: the worker writes scene depth into it and the
+        // main thread depth-tests edit-mode geometry (drawn from the live Coin tree)
+        // against it, so edited objects composite correctly with the static scene.
+        glGenTextures(1, &asyncDepthTex);
+        glBindTexture(GL_TEXTURE_2D, asyncDepthTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, w, h, 0, GL_DEPTH_STENCIL,
+                     GL_UNSIGNED_INT_24_8, nullptr);
         glGenFramebuffers(1, &fboAsyncRead);
         glBindFramebuffer(GL_FRAMEBUFFER, fboAsyncRead);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, asyncTex, 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, asyncDepthTex, 0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
         asyncRenderer = new VRAsyncRenderer();
@@ -343,7 +360,7 @@ void CoinXRWidget::createXrFramebuffers()
         // is applied per frame as a shader uniform, so locomotion moves the world,
         // not the baked geometry
         asyncRenderer->setScene(scene, vpReg);
-        asyncRenderer->setTarget(asyncTex,
+        asyncRenderer->setTarget(asyncTex, asyncDepthTex,
                                  static_cast<int>(m_nRenderWidth), static_cast<int>(m_nRenderHeight));
         // controller model (Inventor .iv), extracted once and drawn per hand pose
         {
@@ -438,6 +455,12 @@ void CoinXRWidget::renderXrFrame()
                             }
                         }
                     }
+                    // keep P and V for the main-thread edit-mode rendering (Coin
+                    // draws the edited objects with these matrices)
+                    if (eyeIndex < 2) {
+                        memcpy(vrEyeP[eyeIndex], P, sizeof(float) * 16);
+                        memcpy(vrEyeV[eyeIndex], V, sizeof(float) * 16);
+                    }
 
                     asyncRenderer->setEyeViewProj(static_cast<int>(eyeIndex), m);
                 });
@@ -452,6 +475,7 @@ void CoinXRWidget::renderXrFrame()
                         }
                     }
                     asyncRenderer->setWorldMatrix(m);
+                    memcpy(vrWorldM, m, sizeof(float) * 16);
                 }
                 // selection ray from the right controller only, in stage space (the
                 // worker draws it with identity world); direction = controller -Z.
@@ -624,11 +648,22 @@ void CoinXRWidget::renderXrFrame()
                 else {
                     // the document can change while VR is active (cube/line builders,
                     // dragging): re-extract the scene, throttled so a continuously
-                    // resized object does not saturate the extractor thread
+                    // resized object does not saturate the extractor thread.
+                    // While an edit session is active (vrEditPaths non-empty) the
+                    // edited objects are drawn live from the Coin tree and no
+                    // re-extraction runs at all -- it resumes when the edit ends
                     const int childCount = scene && dynamic_cast<SoGroup*>(scene) ? dynamic_cast<SoGroup*>(scene)->getNumChildren() : 0;
-                    if ((asyncRenderer->sceneDirtyFlag() || childCount != lastSceneChildCount)
+                    // beginEdit/endEdit force one re-extraction even while an edit
+                    // session is active (drop the edited objects from / return them
+                    // to the static batch); ordinary document changes are suppressed
+                    // during the edit
+                    const bool wantReextract = vrReextractForce
+                        || ((asyncRenderer->sceneDirtyFlag() || childCount != lastSceneChildCount)
+                            && vrEditPaths.empty());
+                    if (wantReextract
                         && !asyncRenderer->sceneBusy()
-                        && sceneReextractTimer.elapsed() >= 150) {
+                        && sceneReextractTimer.elapsed() >= 50) {
+                        vrReextractForce = false;
                         sceneReextractTimer.restart();
                         lastSceneChildCount = childCount;
                         float headPos[3] = {0.f, 0.f, 0.f};
@@ -643,6 +678,67 @@ void CoinXRWidget::renderXrFrame()
                 asyncRenderer->renderPublished();
                 asyncRenderer->waitDone();
                 asyncFrames++;
+
+                // Edit mode: objects being edited are excluded from the extracted
+                // batch, so draw them here from their live Coin subtrees, depth-tested
+                // against the worker's scene depth (shared depth texture). The path
+                // from the scene root applies the ancestor transforms (unit scale,
+                // Body/App::Part placements); the locomotion world matrix goes on the
+                // modelview stack, exactly like the worker's uWorld uniform.
+                if (!vrEditPaths.empty()) {
+                    glBindFramebuffer(GL_FRAMEBUFFER, fboAsyncRead);
+                    glPushAttrib(GL_ALL_ATTRIB_BITS);
+                    glEnable(GL_DEPTH_TEST);
+                    glDepthFunc(GL_LEQUAL);
+                    glEnable(GL_BLEND);
+                    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                    glEnable(GL_SCISSOR_TEST);
+                    // the edit subtrees live under selection roots whose per-action
+                    // stack map is unguarded: serialize with the extractor thread
+                    std::lock_guard<std::mutex> sceneLock(g_vrSceneActionMutex);
+                    for (uint32_t eyeIndex = 0; eyeIndex < 2; eyeIndex++) {
+                        const int x0 = eyeIndex == 0 ? 0 : static_cast<int>(m_nRenderWidth) / 2;
+                        const int vw = static_cast<int>(m_nRenderWidth) / 2;
+                        const int vh = static_cast<int>(m_nRenderHeight);
+                        glViewport(x0, 0, vw, vh);
+                        glScissor(x0, 0, vw, vh);
+                        SbViewportRegion eyeVp;
+                        eyeVp.setViewportPixels(static_cast<short>(x0), 0,
+                                                static_cast<short>(vw), static_cast<short>(vh));
+                        SoGLRenderAction action(eyeVp);
+                        action.setTransparencyType(SoGLRenderAction::BLEND);
+                        glMatrixMode(GL_PROJECTION);
+                        glPushMatrix();
+                        glLoadMatrixf(vrEyeP[eyeIndex]);
+                        glMatrixMode(GL_MODELVIEW);
+                        glPushMatrix();
+                        glLoadMatrixf(vrEyeV[eyeIndex]);
+                        glMultMatrixf(vrWorldM);
+                        // the edit subtrees contain no light nodes and Coin's default
+                        // light model (PHONG) enables GL_LIGHTING without any active
+                        // light, which renders black: set up a headlight manually
+                        // (Coin does not touch GL_LIGHT0 when no light nodes are
+                        // traversed). GL_NORMALIZE: the ancestor unit scale (mm->m)
+                        // would otherwise shrink the normals to zero
+                        glEnable(GL_LIGHTING);
+                        glEnable(GL_LIGHT0);
+                        glEnable(GL_NORMALIZE);
+                        const GLfloat lightPos[4] = {0.f, 0.f, 1.f, 0.f};  // from the camera
+                        const GLfloat lightDiffuse[4] = {0.7f, 0.7f, 0.7f, 1.f};
+                        const GLfloat lightAmbient[4] = {0.25f, 0.25f, 0.25f, 1.f};
+                        const GLfloat lightSpecular[4] = {0.f, 0.f, 0.f, 1.f};  // no specular clip
+                        glLightfv(GL_LIGHT0, GL_POSITION, lightPos);
+                        glLightfv(GL_LIGHT0, GL_DIFFUSE, lightDiffuse);
+                        glLightfv(GL_LIGHT0, GL_AMBIENT, lightAmbient);
+                        glLightfv(GL_LIGHT0, GL_SPECULAR, lightSpecular);
+                        for (SoPath* p : vrEditPaths)
+                            action.apply(p);
+                        glPopMatrix();
+                        glMatrixMode(GL_PROJECTION);
+                        glPopMatrix();
+                    }
+                    glPopAttrib();
+                }
 
                 // Qt overlays on top of the worker-rendered image (main context, after done)
                 glBindFramebuffer(GL_FRAMEBUFFER, fboAsyncRead);
@@ -1944,6 +2040,64 @@ bool CoinXRWidget::vrRayPick(const SbVec3f& origin, const SbVec3f& direction, Sb
         }
     }
     return true;
+}
+
+void CoinXRWidget::vrBeginEdit(const std::vector<std::string>& names)
+{
+    if (!asyncRenderer)
+        return;  // the standard Coin renderer already draws the live tree
+    vrEndEdit();  // replace any previous edit session
+    App::Document* doc = App::GetApplication().getActiveDocument();
+    if (!doc)
+        return;
+    std::vector<SoNode*> roots;
+    for (const std::string& name : names) {
+        App::DocumentObject* obj = doc->getObject(name.c_str());
+        if (!obj)
+            continue;
+        Gui::ViewProvider* vp = Gui::Application::Instance->getViewProvider(obj);
+        if (!vp || !vp->getRoot())
+            continue;
+        SoNode* root = vp->getRoot();
+        // path from the scene root to the view provider root: applying it renders
+        // the object with all ancestor transforms (unit scale, placements)
+        SoSearchAction sa;
+        sa.setNode(root);
+        sa.setInterest(SoSearchAction::FIRST);
+        {
+            // serialize with the extractor thread's scene traversals
+            std::lock_guard<std::mutex> sceneLock(g_vrSceneActionMutex);
+            sa.apply(scene);
+        }
+        SoPath* p = sa.getPath();
+        if (p) {
+            p->ref();
+            vrEditPaths.push_back(p);
+            roots.push_back(root);
+        }
+    }
+    if (vrEditPaths.empty())
+        return;
+    // leave the edited objects out of the extracted batch; the next frame
+    // re-extracts without them and they are drawn live until vrEndEdit()
+    asyncRenderer->setSkipSubtrees(roots);
+    asyncRenderer->sceneContentChanged();
+    vrReextractForce = true;
+}
+
+void CoinXRWidget::vrEndEdit()
+{
+    if (vrEditPaths.empty())
+        return;
+    for (SoPath* p : vrEditPaths)
+        p->unref();
+    vrEditPaths.clear();
+    if (asyncRenderer) {
+        asyncRenderer->setSkipSubtrees({});
+        // put the edited objects back into the static batch (final geometry)
+        asyncRenderer->sceneContentChanged();
+        vrReextractForce = true;
+    }
 }
 
 std::vector<long> CoinXRWidget::vrTriStats()

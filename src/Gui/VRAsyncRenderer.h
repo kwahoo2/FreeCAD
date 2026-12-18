@@ -42,7 +42,11 @@ public:
 
     void setShareContext(QOpenGLContext* ctx);
     void setScene(SoNode* root, const SbViewportRegion& vp);
-    void setTarget(unsigned colorTex, int w, int h);
+    // colorTex and depthTex are textures created on the XR (main) context; textures
+    // are shared across contexts of a share group, so the worker renders into them
+    // and the main thread can depth-test its own geometry (edit mode) against the
+    // worker's depth
+    void setTarget(unsigned colorTex, unsigned depthTex, int w, int h);
     void setEyeViewProj(int eye, const float m[16]);
     void setWorldMatrix(const float m[16]);   // per-frame world transform (locomotion)
     // selection ray for a hand, in stage space (drawn with identity world);
@@ -82,6 +86,11 @@ public:
     // whole scene on the next frame (throttled by the caller)
     void sceneContentChanged() { std::lock_guard<std::mutex> lock(extractMutex); sceneDirty = true; }
     bool sceneDirtyFlag() { std::lock_guard<std::mutex> lock(extractMutex); return sceneDirty; }
+    // subtrees excluded from extraction while they are edited live (edit mode):
+    // the main thread renders them from the Coin tree every frame and they are
+    // re-extracted into the static batch when the edit ends. Only read while the
+    // extraction queue is built (main thread), so no locking is needed
+    void setSkipSubtrees(const std::vector<SoNode*>& nodes) { skipSubtrees = nodes; }
     // true while a re-extraction is still accumulating its shadow batch; callers
     // should not start a new re-extraction then (the dirty flag stays set and the
     // extraction is retried after the swap)
@@ -163,6 +172,7 @@ private:
     SoNode* scene = nullptr;
     SbViewportRegion vpReg;
     unsigned colorTex = 0;   // shared texture used as the worker's color target
+    unsigned depthTex = 0;    // shared depth-stencil texture (main thread depth-tests against it)
     int width = 0, height = 0;
     float eyeViewProj[2][16] = {};
     float worldM[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
@@ -207,6 +217,7 @@ private:
     bool extractFinished = true;
     uint64_t extractGen = 0;     // bumped on every startExtraction, tags queued units
     bool sceneDirty = false;     // set via sceneContentChanged(), consumed by the caller
+    std::vector<SoNode*> skipSubtrees;  // edit-mode subtrees excluded from extraction
     void extractorLoop();
 
     // VR menu batches: one per registered menu scenegraph

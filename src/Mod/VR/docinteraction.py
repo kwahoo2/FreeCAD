@@ -387,6 +387,7 @@ def add_cube(placement):
     doc.addObject("Part::Box", cube_name)
     doc.getObject(cube_name).Placement = placement
     recompute()
+    return cube_name
 
 
 def resize_cube(placement):
@@ -554,6 +555,25 @@ def clear_selection():
     drag_self_axis = None
     drag_self_joint = None
     drag_rot = False
+
+
+def drag_edit_object_names():
+    """Names of the objects drag_object() may move, for the async renderer's edit
+    mode (they are drawn live from the Coin tree while dragged instead of being
+    re-extracted every tick)."""
+    names = []
+    if drag_asm is not None:
+        try:
+            names = [o.Name for o in drag_asm.Group]
+        except Exception:
+            names = []
+    if drag_root is not None and drag_root.Name not in names:
+        names.append(drag_root.Name)
+    if not names and curr_draggable_obj is not None:
+        names.append(curr_draggable_obj.Name)
+    if not names and curr_obj is not None:
+        names.append(curr_obj.Name)
+    return names
 
 
 def deselect_body():

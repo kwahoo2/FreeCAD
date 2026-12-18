@@ -129,6 +129,8 @@
 #include <Inventor/nodes/SoMatrixTransform.h>
 #include <Inventor/actions/SoRayPickAction.h>
 #include <Inventor/actions/SoCallbackAction.h>
+#include <Inventor/actions/SoSearchAction.h>
+#include <Inventor/actions/SoGLRenderAction.h>
 #include <Inventor/details/SoFaceDetail.h>
 #include <Inventor/details/SoLineDetail.h>
 #include <Inventor/SoPath.h>
@@ -220,7 +222,16 @@ private:
     class VRAsyncRenderer* asyncRenderer = nullptr;  // async-render PoC (VR_ASYNC_RENDER=1)
     std::vector<std::pair<SoNode*, int>> asyncMenuNodes;  // menu scenegraph -> renderer menu index
     GLuint asyncTex{ 0 };      // shared color texture: worker renders into it, main blits from it
+    GLuint asyncDepthTex{ 0 }; // shared depth-stencil texture: worker writes it, the main
+                               // thread depth-tests edit-mode geometry against it
     GLuint fboAsyncRead{ 0 };  // main-context FBO with asyncTex attached (blit source)
+    // edit mode: paths (from the scene root) of the objects drawn live from their
+    // Coin subtrees while the async renderer skips them during extraction
+    std::vector<SoPath*> vrEditPaths;
+    bool vrReextractForce = false;  // beginEdit/endEdit force one re-extraction
+    float vrEyeP[2][16] = {};  // per-eye projection matrices, column-major
+    float vrEyeV[2][16] = {};  // per-eye view matrices, column-major
+    float vrWorldM[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};  // locomotion world matrix
     long asyncFrames = 0;                             // frames rendered so far in async mode
     QElapsedTimer sceneReextractTimer;                // throttle for scene re-extraction
     int lastSceneChildCount = -1;                     // detects added/removed document objects
@@ -329,6 +340,13 @@ public:
     // label receives the picked object label, part/isLine the face/line index
     bool vrGpuPick(uint32_t& id, SbVec3f& point, SbVec3f& normal, std::string& label,
                    long long* part = nullptr, bool* isLine = nullptr);
+    // edit mode (async renderer only): the named objects are excluded from the
+    // extracted static batch and drawn every frame from their live Coin subtrees on
+    // the main thread (smooth builder/drag feedback without re-extraction);
+    // vrEndEdit() re-extracts them into the static batch. No-op without the async
+    // renderer (the standard Coin path already draws the live tree)
+    void vrBeginEdit(const std::vector<std::string>& names);
+    void vrEndEdit();
     // GUI root separator (VR menus, ray visuals, labels) to be filled from Python
     // (Mod/VR) and exposed as Gui.VR.guiRoot(); nullptr when VR is off.
     SoSeparator* vrGuiRoot() { return xrSessionStarted ? conMenuSep : nullptr; }

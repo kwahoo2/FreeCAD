@@ -74,6 +74,8 @@ public:
     Py::Object pickRoot(const Py::Tuple&);         // pickRoot() -> pivy SoSeparator under wSep (ray-pickable VR helpers), or None
     Py::Object menuContentChanged(const Py::Tuple&);  // mark VR menu scenegraphs for re-extraction (async renderer)
     Py::Object sceneContentChanged(const Py::Tuple&); // mark the document scene for re-extraction (async renderer)
+    Py::Object beginEdit(const Py::Tuple&); // edit session: draw named objects live from the Coin tree (async renderer)
+    Py::Object endEdit(const Py::Tuple&);   // end the edit session, re-extract into the static batch
     Py::Object setPickHighlightEnabled(const Py::Tuple&); // enable/disable the preselection highlight (async renderer)
     Py::Object setControllerGizmosVisible(const Py::Tuple&); // setControllerGizmosVisible(bool)
     Py::Object overlayDockNames(const Py::Tuple&);   // overlayDockNames() -> [str]

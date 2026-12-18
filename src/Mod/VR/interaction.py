@@ -95,9 +95,42 @@ class InteractMode(Enum):
 
 mode = InteractMode.TELEPORT
 
+_edit_active = False
+
+
+def _begin_edit(names):
+    """Start an async-renderer edit session for the given object names: they are
+    drawn live from their Coin subtrees every frame instead of being re-extracted
+    on every document change (smooth builders/drags). No-op without the async
+    renderer (the standard Coin path already draws the live tree)."""
+    global _edit_active
+    if not names:
+        return
+    try:
+        Gui.VR.beginEdit(list(names))
+        _edit_active = True
+    except Exception:
+        pass
+
+
+def _end_edit():
+    """End the edit session: the edited objects return to the static batch."""
+    global _edit_active
+    if not _edit_active:
+        return
+    try:
+        Gui.VR.endEdit()
+    except Exception:
+        pass
+    _edit_active = False
+
 
 def set_mode(m):
     global mode
+    if m is not mode:
+        # leaving a builder/drag mode ends any active edit session so the edited
+        # objects return to the async renderer's static batch
+        _end_edit()
     mode = m
     print("Interact mode:", mode)
 
@@ -305,10 +338,14 @@ def _interact_cube_builder(trig, just_pressed, just_released):
     _ray.hide()
     con_plac_doc = scene_to_doc_placement(*pose)
     if just_pressed:
-        docInter.add_cube(con_plac_doc)
+        name = docInter.add_cube(con_plac_doc)
+        # edit session: the cube is drawn live from its Coin subtree while it is
+        # resized, instead of re-extracting the whole scene on every tick
+        _begin_edit([name])
     elif trig >= 0.5:
         docInter.resize_cube(con_plac_doc)
     elif just_released:
+        _end_edit()
         docInter.recompute()
 
 
@@ -446,6 +483,9 @@ def _interact_drag_mode(trig, just_pressed, just_released):
         docInter.select_object(con_plac_doc, _view(), picked_doc)
         sel = docInter.get_sel_vec()
         if sel is not None:
+            # edit session: the dragged objects are drawn live from their Coin
+            # subtrees while moving, instead of re-extracting the scene per tick
+            _begin_edit(docInter.drag_edit_object_names())
             _ray.show()
             _ray.make_green()
             _ray.update(origin, direction, doc_to_scene_pnt(sel))
@@ -456,6 +496,7 @@ def _interact_drag_mode(trig, just_pressed, just_released):
         if s_pnt is not None:
             _ray.update(origin, direction, doc_to_scene_pnt(s_pnt))
     else:
+        _end_edit()
         # trigger up: keep the ray visible (red) so the user can aim at the
         # next object
         _ray.make_red()

@@ -177,6 +177,27 @@ void VRSessionPy::init_type()
         "on a later frame (throttled). No-op in the standard Coin renderer.");
 
     add_varargs_method(
+        "beginEdit",
+        &VRSessionPy::beginEdit,
+        "beginEdit(names)\\n"
+        "--\\n"
+        "\\n"
+        "Start an edit session for the named document objects (async renderer\\n"
+        "only): they are excluded from the extracted static batch and drawn\\n"
+        "every frame from their live Coin subtrees, so builders and drags stay\\n"
+        "smooth without scene re-extraction. endEdit() puts them back into the\\n"
+        "static batch. No-op in the standard Coin renderer.");
+
+    add_varargs_method(
+        "endEdit",
+        &VRSessionPy::endEdit,
+        "endEdit()\\n"
+        "--\\n"
+        "\\n"
+        "End the edit session started with beginEdit(): the edited objects are\\n"
+        "re-extracted into the static batch of the async renderer.");
+
+    add_varargs_method(
         "setPickHighlightEnabled",
         &VRSessionPy::setPickHighlightEnabled,
         "setPickHighlightEnabled(enabled)\\n"
@@ -708,6 +729,33 @@ Py::Object VRSessionPy::sceneContentChanged(const Py::Tuple&)
     CoinXRWidget* w = activeVrWidget();
     if (w && w->asyncRendererPtr()) {
         w->asyncRendererPtr()->sceneContentChanged();
+    }
+    return Py::None();
+}
+
+Py::Object VRSessionPy::beginEdit(const Py::Tuple& args)
+{
+    CoinXRWidget* w = activeVrWidget();
+    if (!w || !w->asyncRendererPtr()) {
+        return Py::None();
+    }
+    if (args.size() != 1) {
+        throw Py::ValueError("beginEdit(names) expected a sequence of object names");
+    }
+    Py::Sequence seq(args[0]);
+    std::vector<std::string> names;
+    for (Py::Sequence::size_type i = 0; i < seq.size(); i++) {
+        names.push_back(static_cast<std::string>(Py::String(seq[i])));
+    }
+    w->vrBeginEdit(names);
+    return Py::None();
+}
+
+Py::Object VRSessionPy::endEdit(const Py::Tuple&)
+{
+    CoinXRWidget* w = activeVrWidget();
+    if (w && w->asyncRendererPtr()) {
+        w->vrEndEdit();
     }
     return Py::None();
 }

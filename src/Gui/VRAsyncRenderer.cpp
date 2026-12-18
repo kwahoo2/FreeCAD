@@ -297,9 +297,10 @@ void VRAsyncRenderer::setScene(SoNode* root, const SbViewportRegion& vp)
     vpReg = vp;
 }
 
-void VRAsyncRenderer::setTarget(unsigned tex, int w, int h)
+void VRAsyncRenderer::setTarget(unsigned tex, unsigned depth, int w, int h)
 {
     colorTex = tex;
+    depthTex = depth;
     width = w;
     height = h;
 }
@@ -592,8 +593,13 @@ namespace {
 void collectLeafPaths(SoNode* node, SoPath* path, float rank,
                       VRAsyncRenderer::ExtractUnit st,
                       std::vector<VRAsyncRenderer::ExtractUnit>& out,
-                      bool ignoreSwitch)
+                      bool ignoreSwitch,
+                      const std::vector<SoNode*>& skip)
 {
+    // edit mode: subtrees rendered live by the main thread are left out of the
+    // extracted (static) batch
+    if (std::find(skip.begin(), skip.end(), node) != skip.end())
+        return;
     if (auto* g = dynamic_cast<SoGroup*>(node)) {
         if (!ignoreSwitch) {
             if (auto* sw = dynamic_cast<SoSwitch*>(node)) {
@@ -605,7 +611,7 @@ void collectLeafPaths(SoNode* node, SoPath* path, float rank,
                         return;
                     SoPath* cp = new SoPath(*path);
                     cp->append(g->getChild(w));
-                    collectLeafPaths(g->getChild(w), cp, rank, st, out, ignoreSwitch);
+                    collectLeafPaths(g->getChild(w), cp, rank, st, out, ignoreSwitch, skip);
                     cp->unref();
                     return;
                 }
@@ -627,7 +633,7 @@ void collectLeafPaths(SoNode* node, SoPath* path, float rank,
             }
             SoPath* cp = new SoPath(*path);
             cp->append(ch);
-            collectLeafPaths(ch, cp, rank, st, out, ignoreSwitch);
+            collectLeafPaths(ch, cp, rank, st, out, ignoreSwitch, skip);
             cp->unref();
         }
         return;
@@ -705,7 +711,7 @@ void VRAsyncRenderer::startExtraction(SoNode* root, const float headPos[3], bool
         SoPath* p = new SoPath();
         p->setHead(root);
         p->append(it.second);
-        collectLeafPaths(it.second, p, it.first, ExtractUnit{}, units, false);
+        collectLeafPaths(it.second, p, it.first, ExtractUnit{}, units, false, skipSubtrees);
         p->unref();
     }
     std::stable_sort(units.begin(), units.end(),
@@ -1137,14 +1143,18 @@ void VRAsyncRenderer::run()
         gl.glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(uint32_t), reinterpret_cast<void*>(0));
         gl.glBindVertexArray(0);
     }
-    // Color target is a texture created on the XR (main) context: textures are shared
-    // between contexts of a share group, renderbuffer-attached FBOs are not portable.
-    // Depth stays worker-local.
+    // Color and depth targets are textures created on the XR (main) context:
+    // textures are shared between contexts of a share group, renderbuffer-attached
+    // FBOs are not portable. Sharing the depth texture lets the main thread
+    // depth-test its own geometry (edit mode) against the worker's depth.
+    // Fall back to a worker-local renderbuffer when no shared depth was given.
     GLuint rboDepth = 0;
-    gl.glGenRenderbuffers(1, &rboDepth);
-    rboDepthLocal = rboDepth;
-    gl.glBindRenderbuffer(GL_RENDERBUFFER, rboDepth);
-    gl.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+    if (!depthTex) {
+        gl.glGenRenderbuffers(1, &rboDepth);
+        rboDepthLocal = rboDepth;
+        gl.glBindRenderbuffer(GL_RENDERBUFFER, rboDepth);
+        gl.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+    }
     gl.glGenFramebuffers(1, &fbo);
     gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     qWarning("VRAsyncRenderer: curCtx valid=%d", QOpenGLContext::currentContext() ? QOpenGLContext::currentContext()->isValid() : 0);
@@ -1163,7 +1173,12 @@ void VRAsyncRenderer::run()
     qWarning("VRAsyncRenderer: isTexture(color)=%d w=%d h=%d", gl.glIsTexture(colorTex), width, height);
     gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTex, 0);
     qWarning("VRAsyncRenderer: status color-only=%x err=%x", gl.glCheckFramebufferStatus(GL_FRAMEBUFFER), gl.glGetError());
-    gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rboDepth);
+    if (depthTex) {
+        gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, depthTex, 0);
+    }
+    else {
+        gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rboDepth);
+    }
     qWarning("VRAsyncRenderer: status color+depth=%x err=%x", gl.glCheckFramebufferStatus(GL_FRAMEBUFFER), gl.glGetError());
 
     gl.glBindVertexArray(vao);
