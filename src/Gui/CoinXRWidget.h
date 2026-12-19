@@ -229,6 +229,10 @@ private:
     // edit mode: paths (from the scene root) of the objects drawn live from their
     // Coin subtrees while the async renderer skips them during extraction
     std::vector<SoPath*> vrEditPaths;
+    // retire-on-swap: after vrEndEdit() the edited objects keep being drawn live
+    // until the re-extraction that returns them to the static batch swaps in
+    // (renderedGeneration() passes this generation); 0 = no pending retire
+    uint64_t vrEditRetireAfterGen = 0;
     bool vrReextractForce = false;  // beginEdit/endEdit force one re-extraction
     float vrEyeP[2][16] = {};  // per-eye projection matrices, column-major
     float vrEyeV[2][16] = {};  // per-eye view matrices, column-major
@@ -355,6 +359,7 @@ public:
     // renderer (the standard Coin path already draws the live tree)
     void vrBeginEdit(const std::vector<std::string>& names);
     void vrEndEdit();
+    void clearEditPaths();  // unref + clear vrEditPaths, reset the retire marker
     // GUI root separator (VR menus, ray visuals, labels) to be filled from Python
     // (Mod/VR) and exposed as Gui.VR.guiRoot(); nullptr when VR is off.
     SoSeparator* vrGuiRoot() { return xrSessionStarted ? conMenuSep : nullptr; }

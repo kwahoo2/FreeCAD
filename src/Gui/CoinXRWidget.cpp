@@ -668,6 +668,12 @@ void CoinXRWidget::renderXrFrame()
                 }
                 asyncRenderer->renderPublished();
                 asyncRenderer->waitDone();
+                // retire deferred live edit drawing once the re-extraction that
+                // returned the edited objects to the static batch has swapped in
+                if (vrEditRetireAfterGen != 0
+                    && asyncRenderer->renderedGeneration() > vrEditRetireAfterGen) {
+                    clearEditPaths();
+                }
                 asyncFrames++;
 
                 // Edit mode: objects being edited are excluded from the extracted
@@ -2150,7 +2156,15 @@ void CoinXRWidget::vrBeginEdit(const std::vector<std::string>& names)
 {
     if (!asyncRenderer)
         return;  // the standard Coin renderer already draws the live tree
-    vrEndEdit();  // replace any previous edit session
+    // replace any previous edit session immediately (old vrEndEdit semantics:
+    // drop the live paths and restore the skipped subtrees at once) -- a new
+    // edit session must not inherit a pending retire-on-swap
+    clearEditPaths();
+    if (asyncRenderer) {
+        asyncRenderer->setSkipSubtrees({});
+        asyncRenderer->sceneContentChanged();
+        vrReextractForce = true;
+    }
     App::Document* doc = App::GetApplication().getActiveDocument();
     if (!doc)
         return;
@@ -2186,18 +2200,34 @@ void CoinXRWidget::vrBeginEdit(const std::vector<std::string>& names)
     vrReextractForce = true;
 }
 
+void CoinXRWidget::clearEditPaths()
+{
+    for (SoPath* p : vrEditPaths)
+        p->unref();
+    vrEditPaths.clear();
+    vrEditRetireAfterGen = 0;
+}
+
 void CoinXRWidget::vrEndEdit()
 {
     if (vrEditPaths.empty())
         return;
-    for (SoPath* p : vrEditPaths)
-        p->unref();
-    vrEditPaths.clear();
     if (asyncRenderer) {
         asyncRenderer->setSkipSubtrees({});
         // put the edited objects back into the static batch (final geometry)
         asyncRenderer->sceneContentChanged();
         vrReextractForce = true;
+        // Keep drawing the edited objects live until that re-extraction swaps
+        // in (retire check in renderXrFrame). Clearing vrEditPaths here would
+        // leave a window (measured ~1.7 s on abenics_gears) where the object is
+        // drawn by nothing: not yet in the static batch, no longer live.
+        // Retire only on a swap of a generation STARTED after this call (when
+        // skipSubtrees was already cleared), so an in-flight older generation
+        // swapping in first does not retire early.
+        vrEditRetireAfterGen = asyncRenderer->currentExtractGeneration();
+    }
+    else {
+        clearEditPaths();
     }
 }
 

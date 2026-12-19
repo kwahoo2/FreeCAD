@@ -124,6 +124,12 @@ public:
     // should not start a new re-extraction then (the dirty flag stays set and the
     // extraction is retried after the swap)
     bool sceneBusy() { std::lock_guard<std::mutex> lock(batchMutex); return shadowActive && !shadowReady; }
+    // generation currently displayed by the worker (swapped in) and generation
+    // most recently started by startExtraction(); used by CoinXRWidget to retire
+    // live edit drawing exactly when the re-extraction that returns the edited
+    // objects to the static batch swaps in
+    uint64_t renderedGeneration() { std::lock_guard<std::mutex> lock(batchMutex); return renderedGen; }
+    uint64_t currentExtractGeneration() { std::lock_guard<std::mutex> lock(extractMutex); return extractGen; }
     // preselection highlight (picked-id edge highlight); disabled while a builder
     // mode is active, where the ray is used for placement, not selection
     void setHighlightEnabled(bool e) { highlightEnabled = e; }
