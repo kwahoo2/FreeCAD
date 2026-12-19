@@ -146,7 +146,7 @@ def set_mode(m):
         # leaving a builder/drag mode ends any active edit session so the edited
         # objects return to the async renderer's static batch
         _end_edit()
-        if mode is InteractMode.LINE_BUILDER:
+        if mode in (InteractMode.LINE_BUILDER, InteractMode.DRAG_MODE):
             _set_builder_ray(None)
     mode = m
     print("Interact mode:", mode)
@@ -560,15 +560,26 @@ def _interact_drag_mode(trig, just_pressed, just_released):
             _begin_edit(docInter.drag_edit_object_names())
             _ray.show()
             _ray.make_green()
-            _ray.update(origin, direction, doc_to_scene_pnt(sel))
+            p_scene = doc_to_scene_pnt(sel)
+            _ray.update(origin, direction, p_scene)
+            # async renderer: while dragged, the object is drawn live and
+            # excluded from the worker's static batch, so the worker's GPU pick
+            # would clip the ray at random geometry behind it. Python owns the
+            # ray instead and clips it at the grab point, which moves with the
+            # object (same override mechanism as the line builder)
+            _set_builder_ray((p_scene.x, p_scene.y, p_scene.z))
     elif trig >= 0.5:
         _ray.show()
         _ray.update(origin, direction)
         s_pnt = docInter.drag_object(con_plac_doc)
         if s_pnt is not None:
-            _ray.update(origin, direction, doc_to_scene_pnt(s_pnt))
+            p_scene = doc_to_scene_pnt(s_pnt)
+            _ray.update(origin, direction, p_scene)
+            _set_builder_ray((p_scene.x, p_scene.y, p_scene.z))
     else:
         _end_edit()
+        # drag over: back to the trigger-gated worker ray
+        _set_builder_ray(None)
         # trigger up: keep the ray visible (red) so the user can aim at the
         # next object
         _ray.make_red()
@@ -613,24 +624,29 @@ def _tick():
     # document changes are forwarded by the document observer (_SceneChangeObserver,
     # registered in _start) plus the C++-side scene child count check; no per-tick
     # scan of all document objects here -- too expensive on huge models
-    # the preselection highlight is noise while a builder mode uses the ray for
-    # placement (e.g. the cube being resized would light up under the ray)
-    try:
-        Gui.VR.setPickHighlightEnabled(
-            mode not in (InteractMode.LINE_BUILDER, InteractMode.CUBE_BUILDER))
-    except Exception:
-        pass
     state = Gui.VR.controllerState(SECONDARY_HAND)
     if state is None or not state["poseActive"]:
         return
     trig = state["actions"].get("trigger", 0.0)
+    # during a drag the grabbed object is drawn live and excluded from the
+    # worker's static batch, so the GPU pick hits random geometry behind it:
+    # no preselection highlight and no pick report while the trigger is held
+    dragging = mode == InteractMode.DRAG_MODE and trig >= 0.5
+    # the preselection highlight is noise while a builder mode uses the ray for
+    # placement (e.g. the cube being resized would light up under the ray)
+    try:
+        Gui.VR.setPickHighlightEnabled(
+            not dragging
+            and mode not in (InteractMode.LINE_BUILDER, InteractMode.CUBE_BUILDER))
+    except Exception:
+        pass
     just_pressed = _prev_trig < 0.5 <= trig
     just_released = _prev_trig >= 0.5 > trig
     _prev_trig = trig
 
     # report the GPU-picked object while the trigger is held (async renderer only);
     # printed only when the picked id changes, to avoid spamming every tick
-    if trig >= 0.5 and hasattr(Gui.VR, "gpuPick"):
+    if trig >= 0.5 and not dragging and hasattr(Gui.VR, "gpuPick"):
         r = Gui.VR.gpuPick()
         pid = r.get("id") if r else 0
         if pid != _prev_pick_id:
