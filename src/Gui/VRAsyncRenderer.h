@@ -16,11 +16,15 @@
 #include <atomic>
 #include <condition_variable>
 
-// SoFCSelectionRoot keeps a static per-action stack map without internal locking,
-// so all Coin actions that traverse the document scene (extractor thread's
-// SoCallbackAction, main thread's SoRayPickAction/SoGetBoundingBoxAction) must be
-// serialized against each other through this mutex
-inline std::mutex g_vrSceneActionMutex;
+// Note: SoFCSelectionRoot's per-action stack map is guarded internally
+// (ActionStacksMutex in SoFCUnifiedSelection.cpp, commit 865c6856d5), and the
+// extractor thread only ever runs SoCallbackAction traversals, which dispatch
+// to callback() virtuals and never touch the selection roots' contextMap /
+// SelStack (those are only reached from doAction/rayPick/GLRender on the main
+// thread). The coarse g_vrSceneActionMutex that used to serialize all scene
+// actions was removed: it made the GUI thread stall for whole-leaf extraction
+// times (~1 s) whenever a re-extraction ran concurrently with main-thread
+// raycasts or live edit drawing.
 #include <cstdint>
 #include <functional>
 #include <mutex>

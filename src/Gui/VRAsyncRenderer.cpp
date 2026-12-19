@@ -708,10 +708,7 @@ void VRAsyncRenderer::startExtraction(SoNode* root, const float headPos[3], bool
             for (int i = 0; i < g->getNumChildren(); i++) {
                 SoNode* child = g->getChild(i);
                 SoGetBoundingBoxAction bboxAct(vpReg);
-                {
-                    std::lock_guard<std::mutex> sceneLock(g_vrSceneActionMutex);
-                    bboxAct.apply(child);
-                }
+                bboxAct.apply(child);
                 SbVec3f c = bboxAct.getBoundingBox().getCenter();
                 float dx = c[0] - headPos[0], dy = c[1] - headPos[1], dz = c[2] - headPos[2];
                 items.push_back({dx * dx + dy * dy + dz * dz, child});
@@ -771,12 +768,13 @@ void VRAsyncRenderer::extractorLoop()
                 extractFinished = true;
         }
         Batch b;
-        {
-            // serialize against main-thread actions on the same scene (selection
-            // roots keep an unguarded per-action stack map -- see g_vrSceneActionMutex)
-            std::lock_guard<std::mutex> sceneLock(g_vrSceneActionMutex);
-            extractBatchPath(unit.path, unit.mat, unit.matBinding, unit.baseColor, b);
-        }
+        // No coarse scene-action mutex here: SoFCSelectionRoot guards its
+        // per-action stack map internally (ActionStacksMutex), and a
+        // SoCallbackAction traversal only dispatches to callback() virtuals,
+        // which never touch the selection roots' contextMap/SelStack (main
+        // thread only). Holding a scene-wide lock for a whole leaf made the
+        // GUI thread stall ~1 s during re-extractions.
+        extractBatchPath(unit.path, unit.mat, unit.matBinding, unit.baseColor, b);
         if (b.vertexCount > 0 || b.tvertexCount > 0 || b.lineVertexCount > 0) {
             std::lock_guard<std::mutex> lock(batchMutex);
             pendingChunks.push_back({unit.gen, std::move(b)});

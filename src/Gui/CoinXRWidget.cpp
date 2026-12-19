@@ -684,9 +684,11 @@ void CoinXRWidget::renderXrFrame()
                     glEnable(GL_BLEND);
                     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                     glEnable(GL_SCISSOR_TEST);
-                    // the edit subtrees live under selection roots whose per-action
-                    // stack map is unguarded: serialize with the extractor thread
-                    std::lock_guard<std::mutex> sceneLock(g_vrSceneActionMutex);
+                    // No coarse scene-action mutex: selection roots guard their
+                    // per-action stack map internally (ActionStacksMutex), and
+                    // the extractor thread only runs SoCallbackAction traversals
+                    // (callback() virtuals), which never touch the contextMap /
+                    // SelStack that this GLRender action uses.
                     for (uint32_t eyeIndex = 0; eyeIndex < 2; eyeIndex++) {
                         const int x0 = eyeIndex == 0 ? 0 : static_cast<int>(m_nRenderWidth) / 2;
                         const int vw = static_cast<int>(m_nRenderWidth) / 2;
@@ -2108,12 +2110,10 @@ bool CoinXRWidget::vrRayPick(const SbVec3f& origin, const SbVec3f& direction, Sb
     std::lock_guard<std::mutex> lock(vrMutex);
     SoRayPickAction pickAction(vpReg);
     pickAction.setRay(origin, direction, nearPlane, farPlane);
-    {
-        // the scene contains selection roots with an unguarded per-action stack
-        // map; serialize with the extractor thread's actions (g_vrSceneActionMutex)
-        std::lock_guard<std::mutex> sceneLock(g_vrSceneActionMutex);
-        pickAction.apply(wSep);
-    }
+    // No coarse scene-action mutex (see VRAsyncRenderer.h): selection roots
+    // guard their per-action stack map internally, and the extractor thread's
+    // SoCallbackAction traversals never touch this action's contextMap/SelStack.
+    pickAction.apply(wSep);
     const SoPickedPoint* pickedPoint = pickAction.getPickedPoint();
     if (!pickedPoint) {
         return false;
@@ -2168,11 +2168,8 @@ void CoinXRWidget::vrBeginEdit(const std::vector<std::string>& names)
         SoSearchAction sa;
         sa.setNode(root);
         sa.setInterest(SoSearchAction::FIRST);
-        {
-            // serialize with the extractor thread's scene traversals
-            std::lock_guard<std::mutex> sceneLock(g_vrSceneActionMutex);
-            sa.apply(scene);
-        }
+        // No coarse scene-action mutex (see VRAsyncRenderer.h note).
+        sa.apply(scene);
         SoPath* p = sa.getPath();
         if (p) {
             p->ref();
