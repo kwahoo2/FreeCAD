@@ -416,7 +416,6 @@ def resize_cube(placement):
 
 
 def select_object(con_plac, view, point_coords=None):
-    _notify_scene_changed()
     """con_plac: controller placement in document coordinates (App.Placement)."""
     doc = App.ActiveDocument
     ray_axis = con_plac.Rotation.multVec(App.Vector(0, 0, 1))
@@ -602,7 +601,6 @@ def get_selection_label():
 
 
 def drag_object(con_plac):
-    _notify_scene_changed()
     """con_plac: controller placement in document coordinates."""
     old_obj_plac = draggable_obj_plac_at_sel
     old_con_plac = con_plac_at_sel
@@ -857,7 +855,6 @@ def toggle_active_body_visibility():
 
 
 def update_edit_transf(con_plac):
-    _notify_scene_changed()
     """con_plac: controller placement in document coordinates."""
     if not edit_sel_pnt:
         return
@@ -937,7 +934,6 @@ def _valid_profile_subobjs(obj, sub_objs):
 
 
 def set_start_edit(con_plac, view):
-    _notify_scene_changed()
     """con_plac: controller placement in document coordinates."""
     doc = App.ActiveDocument
     ray_axis = con_plac.Rotation.multVec(App.Vector(0, 0, 1))
