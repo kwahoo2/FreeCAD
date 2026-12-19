@@ -687,6 +687,10 @@ void VRAsyncRenderer::startExtraction(SoNode* root, const float headPos[3], bool
         else {
             shadowActive = false;
             renderedGen = gen;  // first extraction: progressive load into `local`
+            // chunks stream in baked with the live node values; track the scale
+            // this generation started with (a slider move mid-load queues a
+            // re-extraction via vrSetModelScale, see extracting())
+            bakedModelScale.store(pendingBakedScale.load());
         }
     }
     if (!root) {
@@ -1372,17 +1376,31 @@ void VRAsyncRenderer::run()
                     // else: stale chunk from an abandoned generation, drop it
                 }
                 if (shadowReady && shadowActive && shadowGen > renderedGen) {
-                    // the new extraction is complete: swap atomically, so the old
-                    // geometry stays on screen until the new one is ready (no flicker)
-                    local = std::move(shadowBatch);
-                    shadowBatch = Batch{};
-                    renderedGen = shadowGen;
-                    shadowActive = false;
-                    shadowReady = false;
-                    uploadedVerts = 0;
-                    uploadedTVerts = 0;
-                    uploadedLineVerts = 0;
-                    idNormalsLocal = idNormals;
+                    if (currentModelScale.load() != pendingBakedScale.load()) {
+                        // the scale slider moved while this generation was being
+                        // extracted, so its chunks may bake a mix of old/new scales;
+                        // drop it -- vrSetModelScale queued a re-extraction
+                        // (sceneDirty) that produces a consistent generation, and
+                        // the old batch stays on screen meanwhile
+                        shadowBatch = Batch{};
+                        shadowActive = false;
+                        shadowReady = false;
+                    }
+                    else {
+                        // the new extraction is complete: swap atomically, so the old
+                        // geometry stays on screen until the new one is ready (no flicker)
+                        local = std::move(shadowBatch);
+                        shadowBatch = Batch{};
+                        renderedGen = shadowGen;
+                        shadowActive = false;
+                        shadowReady = false;
+                        uploadedVerts = 0;
+                        uploadedTVerts = 0;
+                        uploadedLineVerts = 0;
+                        idNormalsLocal = idNormals;
+                        // the swapped-in generation baked pendingBakedScale
+                        bakedModelScale.store(pendingBakedScale.load());
+                    }
                 }
                 if (!shadowActive) {
                     currentTris = static_cast<long>(local.vertexCount / 3);
@@ -1543,7 +1561,22 @@ void VRAsyncRenderer::run()
             std::lock_guard<std::mutex> lock(batchMutex);
             memcpy(wm, worldM, sizeof(wm));
         }
-        gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
+        // draw-time model-scale correction (see setCurrentModelScale in the
+        // header): the baked vertices carry the SoScale value of their extraction
+        // generation. A uniform scale about the origin commutes with the baked
+        // rotation, so the correction is uWorld * diag(k,k,k,1) -- in column-major
+        // storage that scales the three basis columns (first 12 floats) and leaves
+        // the translation column untouched.
+        float wmDraw[16];
+        memcpy(wmDraw, wm, sizeof(wmDraw));
+        {
+            const float baked = bakedModelScale.load();
+            const float k = baked > 0.f ? currentModelScale.load() / baked : 1.f;
+            if (k != 1.f)
+                for (int i = 0; i < 12; i++)
+                    wmDraw[i] *= k;
+        }
+        gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wmDraw);
         frameNo++;
 
         // Right hand vs menus, resolved every frame after the pick block below:
@@ -1594,7 +1627,7 @@ void VRAsyncRenderer::run()
                 gl.glEnable(GL_DEPTH_TEST);
                 gl.glUseProgram(idProg);
                 gl.glUniformMatrix4fv(idUViewProj, 1, GL_FALSE, vp);
-                gl.glUniformMatrix4fv(idUWorld, 1, GL_FALSE, wm);
+                gl.glUniformMatrix4fv(idUWorld, 1, GL_FALSE, wmDraw);
                 // face pass: triangles into the id buffer, center pixel = the ray
                 GLuint faceId = 0;
                 float faceDepth = 1.f;
@@ -1615,7 +1648,7 @@ void VRAsyncRenderer::run()
                     gl.glBindVertexArray(vaoHelper);
                     gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(helperLocal.vertexCount + helperLocal.tvertexCount));
                     gl.glBindVertexArray(0);
-                    gl.glUniformMatrix4fv(idUWorld, 1, GL_FALSE, wm);
+                    gl.glUniformMatrix4fv(idUWorld, 1, GL_FALSE, wmDraw);
                 }
                 gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, &faceId);
                 gl.glReadPixels(idSize / 2, idSize / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &faceDepth);
@@ -1668,7 +1701,7 @@ void VRAsyncRenderer::run()
                     }
                 };
                 if (local.lineVertexCount > 0)
-                    scanLines(local.lineVerts, local.lineIds, local.lineVertexCount, wm);
+                    scanLines(local.lineVerts, local.lineIds, local.lineVertexCount, wmDraw);
                 if (helperGpuUploaded && helperLocal.lineVertexCount > 0) {
                     float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
                     scanLines(helperLocal.lineVerts, helperLocal.lineIds, helperLocal.lineVertexCount, ident);
@@ -1683,9 +1716,13 @@ void VRAsyncRenderer::run()
                     auto fit = idNormalsLocal.find(faceId);
                     if (fit != idNormalsLocal.end()) {
                         const float* n = fit->second.data();
-                        const float nx = wm[0]*n[0] + wm[4]*n[1] + wm[8]*n[2];
-                        const float ny = wm[1]*n[0] + wm[5]*n[1] + wm[9]*n[2];
-                        const float nz = wm[2]*n[0] + wm[6]*n[1] + wm[10]*n[2];
+                        // rotate into stage space by the draw matrix and renormalize
+                        // (the scale correction would otherwise skew cosA by k)
+                        float nx = wmDraw[0]*n[0] + wmDraw[4]*n[1] + wmDraw[8]*n[2];
+                        float ny = wmDraw[1]*n[0] + wmDraw[5]*n[1] + wmDraw[9]*n[2];
+                        float nz = wmDraw[2]*n[0] + wmDraw[6]*n[1] + wmDraw[10]*n[2];
+                        const float nl = sqrtf(nx*nx + ny*ny + nz*nz);
+                        if (nl > 1e-20f) { nx /= nl; ny /= nl; nz /= nl; }
                         const float cosA = fabsf(dn[0]*nx + dn[1]*ny + dn[2]*nz);
                         depthEps = kLinePickTolMeters / (cosA > 0.15f ? cosA : 0.15f);
                     }
@@ -1714,13 +1751,20 @@ void VRAsyncRenderer::run()
                         curPickPoint[2] = o[2] + d[2] / dl * dist;
                     }
                     // face normal of the picked group (scene space), rotated by the
-                    // current world transform into stage space
+                    // current world transform into stage space; renormalized so the
+                    // scale correction does not change its length (SoRayPickAction
+                    // reports unit normals)
                     auto nit = idNormalsLocal.find(rid);
                     if (nit != idNormalsLocal.end()) {
                         const float* n = nit->second.data();
-                        curPickNormal[0] = wm[0] * n[0] + wm[4] * n[1] + wm[8] * n[2];
-                        curPickNormal[1] = wm[1] * n[0] + wm[5] * n[1] + wm[9] * n[2];
-                        curPickNormal[2] = wm[2] * n[0] + wm[6] * n[1] + wm[10] * n[2];
+                        float nx = wmDraw[0] * n[0] + wmDraw[4] * n[1] + wmDraw[8] * n[2];
+                        float ny = wmDraw[1] * n[0] + wmDraw[5] * n[1] + wmDraw[9] * n[2];
+                        float nz = wmDraw[2] * n[0] + wmDraw[6] * n[1] + wmDraw[10] * n[2];
+                        const float nl = sqrtf(nx*nx + ny*ny + nz*nz);
+                        if (nl > 1e-20f) { nx /= nl; ny /= nl; nz /= nl; }
+                        curPickNormal[0] = nx;
+                        curPickNormal[1] = ny;
+                        curPickNormal[2] = nz;
                     }
                 }
             }
@@ -1898,7 +1942,7 @@ void VRAsyncRenderer::run()
                         lastRayEnd[2] = ez;
                     }
                 }
-                gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
+                gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wmDraw);
             }
             // controller model per hand, posed in stage space via uWorld
             if (ctrlGpuUploaded) {
@@ -1921,7 +1965,7 @@ void VRAsyncRenderer::run()
                         gl.glBindVertexArray(0);
                     }
                 }
-                gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
+                gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wmDraw);
             }
             // VR menus: posed quads in stage space, drawn last and unculled
             // (menu widgets are single-sided quads)
@@ -1947,7 +1991,7 @@ void VRAsyncRenderer::run()
                         gl.glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(mb.lineVertexCount));
                         gl.glBindVertexArray(0);
                     }
-                    gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
+                    gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wmDraw);
                 }
             }
             // stage-space helpers (working plane, line preview): identity world,
@@ -1973,7 +2017,7 @@ void VRAsyncRenderer::run()
                     gl.glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(helperLocal.lineVertexCount));
                     gl.glBindVertexArray(0);
                 }
-                gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
+                gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wmDraw);
             }
             if (asyncDebug && eye == 0) {
                 // debug: draw the same VBO with identity view-proj

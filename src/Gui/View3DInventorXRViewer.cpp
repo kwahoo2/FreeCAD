@@ -75,11 +75,9 @@ void View3DInventorXRViewer::keyPressEvent(QKeyEvent *event)
 
 
     if (event->key() == Qt::Key_Plus) {
-        scale->scaleFactor.setValue(scale->scaleFactor.getValue() * 2.0f) ;
-        if (asyncRendererPtr()) asyncRendererPtr()->sceneContentChanged();
+        vrSetModelScale(scale->scaleFactor.getValue()[0] * 2.0f);
     } else if (event->key() == Qt::Key_Minus) {
-        scale->scaleFactor.setValue(scale->scaleFactor.getValue() * 0.2f) ;
-        if (asyncRendererPtr()) asyncRendererPtr()->sceneContentChanged();
+        vrSetModelScale(scale->scaleFactor.getValue()[0] * 0.2f);
     } else if (event->key() == Qt::Key_S) {
             basePosition += SbVec3f(0,0,increment) ;
     } else if (event->key() == Qt::Key_W) {

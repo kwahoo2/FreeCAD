@@ -622,6 +622,10 @@ void CoinXRWidget::renderXrFrame()
                         headPos[1] = 0.5f * (eyeViewStates[0].pose.position.y + eyeViewStates[1].pose.position.y);
                         headPos[2] = 0.5f * (eyeViewStates[0].pose.position.z + eyeViewStates[1].pose.position.z);
                     }
+                    // tell the worker which scale this generation bakes, so the
+                    // draw-time scale correction stays exact across re-extractions
+                    asyncRenderer->setPendingBakedScale(vrModelScale());
+                    asyncRenderer->setCurrentModelScale(vrModelScale());
                     asyncRenderer->startExtraction(scene, headPos, true);
                     lastSceneChildCount = scene && dynamic_cast<SoGroup*>(scene)
                         ? dynamic_cast<SoGroup*>(scene)->getNumChildren() : 0;
@@ -648,6 +652,8 @@ void CoinXRWidget::renderXrFrame()
                         vrReextractForce = false;
                         sceneReextractTimer.restart();
                         lastSceneChildCount = childCount;
+                        asyncRenderer->setPendingBakedScale(vrModelScale());
+                        asyncRenderer->setCurrentModelScale(vrModelScale());
                         float headPos[3] = {0.f, 0.f, 0.f};
                         if (eyeViewStates.size() >= 2) {
                             headPos[0] = 0.5f * (eyeViewStates[0].pose.position.x + eyeViewStates[1].pose.position.x);
@@ -1919,9 +1925,16 @@ void CoinXRWidget::vrSetModelScale(float sf)
     if (modelScaleNode) {
         modelScaleNode->scaleFactor.setValue(sf, sf, sf);
     }
-    // the scale is baked into the extracted vertices: re-extract the scene
+    // The async worker applies the scale as a draw-time correction uniform
+    // (current/baked on uWorld), so a slider move is instant even on huge
+    // models -- no re-extraction freeze. The node still carries the scale for
+    // the Coin path, the live edit-mode drawing and the Python conversions.
+    // Only when an extraction is in flight (its chunks may bake a mix of
+    // old/new scales) queue one re-extraction to restore consistency.
     if (asyncRenderer) {
-        asyncRenderer->sceneContentChanged();
+        asyncRenderer->setCurrentModelScale(sf);
+        if (asyncRenderer->extracting())
+            asyncRenderer->sceneContentChanged();
     }
 }
 

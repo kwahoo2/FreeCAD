@@ -49,6 +49,19 @@ public:
     void setTarget(unsigned colorTex, unsigned depthTex, int w, int h);
     void setEyeViewProj(int eye, const float m[16]);
     void setWorldMatrix(const float m[16]);   // per-frame world transform (locomotion)
+    // worker-side model scale: the extraction bakes the workplace SoScale value
+    // into the vertices, so a scale change would otherwise need a full
+    // re-extraction (a visible freeze on huge models). Instead the worker applies
+    // current/baked as a draw-time correction on uWorld, which makes slider moves
+    // instant. setPendingBakedScale() must be called before every startExtraction()
+    // with the scale that generation will bake; the worker adopts it as the baked
+    // scale when the generation is swapped in.
+    void setCurrentModelScale(float s) { currentModelScale.store(s); }
+    void setPendingBakedScale(float s) { pendingBakedScale.store(s); }
+    // true while the extractor thread is still pulling leaves (covers the
+    // progressive first load, which sceneBusy() does not -- it only tracks the
+    // double-buffered re-extractions)
+    bool extracting() { std::lock_guard<std::mutex> lock(extractMutex); return !extractFinished; }
     // selection ray for a hand, in stage space (drawn with identity world);
     // length <= 0 disables picking for that hand
     void setRay(int hand, const float origin[3], const float dir[3], float length);
@@ -184,6 +197,10 @@ private:
     int width = 0, height = 0;
     float eyeViewProj[2][16] = {};
     float worldM[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    // model-scale tracking for the draw-time correction (see setCurrentModelScale)
+    std::atomic<float> currentModelScale {0.001f};   // scale the user currently sees
+    std::atomic<float> bakedModelScale {0.001f};     // scale of the displayed batch
+    std::atomic<float> pendingBakedScale {0.001f};   // scale the in-flight generation bakes
     float rayOrigin[2][3] = {};
     float rayDir[2][3] = {};
     float rayLen[2] = {0.f, 0.f};
