@@ -1030,6 +1030,14 @@ def cancel_edit_mode():
     edit_mode = EditMode.NONE
 
 
+def edit_drag_active():
+    """True while a pad/pocket drag is in progress (feature created, edit not
+    finished). During the drag the controller ray belongs to the edit, even
+    when it crosses the floating edit menu."""
+    return (edit_started and curr_feature_obj is not None
+            and edit_mode in (EditMode.PAD, EditMode.POCKET))
+
+
 def _sel_profile():
     """Return (object, subelement) of the current selection or (None, '')."""
     selection = Gui.Selection.getSelectionEx()

@@ -477,6 +477,10 @@ def _interact_select_mode(trig, just_pressed, just_released):
                     _edit_menu.show_menu()
             set_status(docInter.get_selection_label())
     else:
+        # during an active pad/pocket drag the ray belongs to the edit, even
+        # when it crosses the floating edit menu (the menu is glued near the
+        # controller and can sit between the hand and the edited object)
+        dragging = docInter.edit_drag_active()
         if just_pressed and not menu_picked:
             # start editing only if the menu wasn't accidentally hit
             docInter.set_start_edit(con_plac_doc, _view())
@@ -486,7 +490,7 @@ def _interact_select_mode(trig, just_pressed, just_released):
             fname = docInter.get_edit_feature_name()
             if fname:
                 _begin_edit([fname])
-        elif trig >= 0.5 and not menu_picked:
+        elif trig >= 0.5 and (not menu_picked or dragging):
             _ray.show()
             s_pnt = docInter.update_edit_transf(con_plac_doc)
             if s_pnt is not None:
@@ -504,7 +508,7 @@ def _interact_select_mode(trig, just_pressed, just_released):
         # feature label is hidden
         _geo_prev.clean_feature_preview()  # hide the label
         _end_edit()  # end any pad/pocket edit session (no-op when none active)
-        if menu_picked:
+        if menu_picked and not docInter.edit_drag_active():
             widget = _edit_menu.find_picked_widget(tail, tex, menu_point)
             process_edit_selection(widget)
         else:
