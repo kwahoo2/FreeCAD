@@ -913,11 +913,13 @@ def set_start_edit(con_plac, view):
         return
     curr_feature_obj = None
     sub_objs = ['', ]
-    if (curr_obj.TypeId == 'PartDesign::Pad'
-            or curr_obj.TypeId == 'PartDesign::Pocket'):
-        subs = selection[0].SubElementNames
-        if len(subs):
-            sub_objs = [subs[0], ]
+    subs = selection[0].SubElementNames
+    if subs and subs[0].startswith('Face'):
+        # pad/pocket from the selected face of any solid (e.g. the tip of a
+        # Body); previously only Pad/Pocket selections kept their subelement,
+        # so a face selection on a plain solid silently used the whole object
+        # as the profile
+        sub_objs = [subs[0], ]
     if edit_mode == EditMode.PAD:
         body = find_add_body()
         if not curr_obj:  # asking again, since adding obj to the Body might fail
@@ -936,7 +938,10 @@ def set_start_edit(con_plac, view):
         if not curr_obj:
             print("Pocket failed, no object selected")
             return
-        add_obj_to_body(curr_obj, body)
+        # only add when the object is not already in this body (re-adding an
+        # existing member falls into the exception path and clears the selection)
+        if curr_obj.getParentGeoFeatureGroup() is not body:
+            add_obj_to_body(curr_obj, body)
         curr_feature_obj = body.newObject('PartDesign::Pocket', 'Pocket')
         curr_feature_obj.Profile = (curr_obj, sub_objs)
         curr_obj.ViewObject.Visibility = False
@@ -1009,16 +1014,18 @@ def find_add_body(allow_creation=True):
         doc = App.ActiveDocument
     else:
         return None
+    # prefer the body that already contains the object: a feature created in a
+    # different body cannot reference this object's faces (PartDesign forbids
+    # cross-body links), which produced an invalid (null shape) feature
+    parent_group = obj.getParentGeoFeatureGroup()
+    if parent_group and parent_group.TypeId == 'PartDesign::Body':
+        return parent_group
     body = get_active_body()
     # create a body if not exists and make it active
     if not body:
         if not allow_creation:
             return None
         body = create_body()
-    # check if object has a body parent already (do nothing then)
-    parent_group = obj.getParentGeoFeatureGroup()
-    if parent_group and parent_group.TypeId == 'PartDesign::Body':
-        return body
     add_obj_to_body(obj, body)
     body.ViewObject.Visibility = True
     return body
