@@ -1520,7 +1520,12 @@ void VRAsyncRenderer::run()
             helperGpuUploaded = true;
         }
         gl.glEnable(GL_DEPTH_TEST);
-        gl.glEnable(GL_CULL_FACE);
+        // No backface culling: Coin renders double-sided by default, and CAD
+        // geometry includes open faces (Draft wires with MakeFace, working
+        // planes) that must stay visible from both sides. Culling hid them
+        // when viewed from behind (and made the id pass miss back-facing
+        // triangles, so GPU picking failed from that side too).
+        gl.glDisable(GL_CULL_FACE);
         gl.glClearColor(0.0f, 0.0f, 0.8f, 1.0f);
         gl.glUseProgram(prog);
         gl.glUniform3f(uLightDir, -0.4f, 0.8f, 0.45f);
@@ -1862,7 +1867,6 @@ void VRAsyncRenderer::run()
                     const size_t totalVerts = mb.vertexCount + mb.tvertexCount;
                     if (!vis || totalVerts == 0)
                         continue;
-                    gl.glDisable(GL_CULL_FACE);
                     gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, pm);
                     gl.glBindVertexArray(vaoMenu[mi]);
                     gl.glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(totalVerts));
@@ -1872,7 +1876,6 @@ void VRAsyncRenderer::run()
                         gl.glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(mb.lineVertexCount));
                         gl.glBindVertexArray(0);
                     }
-                    gl.glEnable(GL_CULL_FACE);
                     gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
                 }
             }
@@ -1880,7 +1883,6 @@ void VRAsyncRenderer::run()
             // transparent faces (the working plane) drawn blended after the opaque
             if (helperGpuUploaded && (helperLocal.vertexCount + helperLocal.tvertexCount) > 0) {
                 float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
-                gl.glDisable(GL_CULL_FACE);
                 gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, ident);
                 gl.glBindVertexArray(vaoHelper);
                 if (helperLocal.vertexCount > 0)
@@ -1900,7 +1902,6 @@ void VRAsyncRenderer::run()
                     gl.glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(helperLocal.lineVertexCount));
                     gl.glBindVertexArray(0);
                 }
-                gl.glEnable(GL_CULL_FACE);
                 gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
             }
             if (asyncDebug && eye == 0) {
