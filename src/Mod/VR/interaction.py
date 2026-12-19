@@ -435,6 +435,12 @@ def _interact_select_mode(trig, just_pressed, just_released):
         if just_pressed and not menu_picked:
             # start editing only if the menu wasn't accidentally hit
             docInter.set_start_edit(con_plac_doc, _view())
+            # edit session for pad/pocket: the feature is drawn live from its
+            # Coin subtree while its length is dragged, instead of re-extracting
+            # the scene on every recompute
+            fname = docInter.get_edit_feature_name()
+            if fname:
+                _begin_edit([fname])
         elif trig >= 0.5 and not menu_picked:
             _ray.show()
             s_pnt = docInter.update_edit_transf(con_plac_doc)
@@ -452,6 +458,7 @@ def _interact_select_mode(trig, just_pressed, just_released):
         # the ray itself stays visible (red on the next idle frame), only the
         # feature label is hidden
         _geo_prev.clean_feature_preview()  # hide the label
+        _end_edit()  # end any pad/pocket edit session (no-op when none active)
         if menu_picked:
             widget = _edit_menu.find_picked_widget(tail, tex, menu_point)
             process_edit_selection(widget)

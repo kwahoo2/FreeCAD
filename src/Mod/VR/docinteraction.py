@@ -975,6 +975,11 @@ def get_edit_info():
     return edit_mode, length
 
 
+def get_edit_feature_name():
+    """Name of the feature object being edited (pad/pocket), or None."""
+    return curr_feature_obj.Name if curr_feature_obj is not None else None
+
+
 def create_body(add_obj=False):
     doc = App.ActiveDocument
     body = doc.addObject("PartDesign::Body", "Body")
