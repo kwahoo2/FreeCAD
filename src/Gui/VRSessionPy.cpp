@@ -207,6 +207,27 @@ void VRSessionPy::init_type()
         "in the async VR renderer. No-op in the standard Coin renderer.");
 
     add_varargs_method(
+        "setBuilderRay",
+        &VRSessionPy::setBuilderRay,
+        "setBuilderRay(point)\\n"
+        "--\\n"
+        "\\n"
+        "Builder-mode override of the right-hand ray in the async VR renderer:\\n"
+        "the ray stays visible regardless of the trigger and clips at the given\\n"
+        "stage-space placement point (drawn with the hit sphere there). Pass None\\n"
+        "to clear the override. No-op in the standard Coin renderer.");
+
+    add_varargs_method(
+        "rayState",
+        &VRSessionPy::rayState,
+        "rayState() -> dict\\n"
+        "--\\n"
+        "\\n"
+        "Diagnostic readback of the right-hand ray as last drawn by the async\\n"
+        "renderer: {'visible': bool, 'clipped': bool, 'end': (x, y, z)}.\\n"
+        "None in the standard Coin renderer or when VR is off.");
+
+    add_varargs_method(
         "pickRoot",
         &VRSessionPy::pickRoot,
         "pickRoot() -> pivy.coin.SoSeparator or None\\n"
@@ -771,6 +792,48 @@ Py::Object VRSessionPy::setPickHighlightEnabled(const Py::Tuple& args)
         w->asyncRendererPtr()->setHighlightEnabled(enabled);
     }
     return Py::None();
+}
+
+Py::Object VRSessionPy::setBuilderRay(const Py::Tuple& args)
+{
+    CoinXRWidget* w = activeVrWidget();
+    if (!w || !w->asyncRendererPtr()) {
+        return Py::None();
+    }
+    if (args.size() != 1) {
+        throw Py::ValueError("setBuilderRay(point) expected");
+    }
+    Py::Object arg(args[0]);
+    if (arg.isNone()) {
+        w->asyncRendererPtr()->setBuilderRay(nullptr, false);
+        return Py::None();
+    }
+    Py::Sequence s(arg);
+    if (s.size() != 3) {
+        throw Py::ValueError("setBuilderRay point must be an (x, y, z) sequence");
+    }
+    float p[3];
+    for (int i = 0; i < 3; i++) {
+        p[i] = static_cast<float>(PyFloat_AsDouble(s[i].ptr()));
+    }
+    w->asyncRendererPtr()->setBuilderRay(p, true);
+    return Py::None();
+}
+
+Py::Object VRSessionPy::rayState(const Py::Tuple&)
+{
+    CoinXRWidget* w = activeVrWidget();
+    if (!w || !w->asyncRendererPtr()) {
+        return Py::None();
+    }
+    bool visible = false, clipped = false;
+    float end[3] = {0.f, 0.f, 0.f};
+    w->asyncRendererPtr()->getRayState(&visible, &clipped, end);
+    Py::Dict dict;
+    dict.setItem("visible", Py::Boolean(visible));
+    dict.setItem("clipped", Py::Boolean(clipped));
+    dict.setItem("end", vec3ToTuple(SbVec3f(end[0], end[1], end[2])));
+    return dict;
 }
 
 Py::Object VRSessionPy::guiRoot(const Py::Tuple&)

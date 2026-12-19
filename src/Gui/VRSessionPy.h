@@ -77,6 +77,8 @@ public:
     Py::Object beginEdit(const Py::Tuple&); // edit session: draw named objects live from the Coin tree (async renderer)
     Py::Object endEdit(const Py::Tuple&);   // end the edit session, re-extract into the static batch
     Py::Object setPickHighlightEnabled(const Py::Tuple&); // enable/disable the preselection highlight (async renderer)
+    Py::Object setBuilderRay(const Py::Tuple&);   // setBuilderRay(point or None): Python-owned right-hand ray (async renderer)
+    Py::Object rayState(const Py::Tuple&);        // rayState() -> {'visible': bool, 'clipped': bool, 'end': (x,y,z)} (async renderer)
     Py::Object setControllerGizmosVisible(const Py::Tuple&); // setControllerGizmosVisible(bool)
     Py::Object overlayDockNames(const Py::Tuple&);   // overlayDockNames() -> [str]
     Py::Object overlayAdd(const Py::Tuple&);         // overlayAdd(name) -> index

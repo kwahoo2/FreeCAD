@@ -58,6 +58,13 @@ public:
     // ray at this point and draws the hit sphere there; for the right hand a
     // menu hit wins over the GPU scene pick while the trigger is held
     void setRayHit(int hand, const float point[3], bool valid);
+    // builder-mode ray override for the right hand: Python (Mod/VR line builder)
+    // owns the ray -- it stays visible regardless of the trigger and clips at the
+    // given placement point, which can be a snap point the GPU pick cannot see
+    // (e.g. the SoPointSet preview vertices). Cleared with valid=false.
+    void setBuilderRay(const float point[3], bool valid);
+    // diagnostic readback of the right-hand ray as last drawn by the worker
+    void getRayState(bool* visible, bool* clipped, float end[3]);
     // controller model (Inventor .iv) extracted once, drawn per hand at ctrlPose;
     // pose is a stage-space matrix, column-major
     bool loadControllerModel(const char* path);
@@ -183,6 +190,13 @@ private:
     bool rayVisible[2] = {false, false};
     float rayHit[2][3] = {};
     bool rayHitValid[2] = {false, false};
+    // builder-mode ray override (right hand, driven from Python)
+    bool builderRayActive = false;
+    float builderRayPoint[3] = {};
+    // diagnostic readback of the right-hand ray as last drawn by the worker
+    bool lastRayVisible = false;
+    bool lastRayClipped = false;
+    float lastRayEnd[3] = {};
     float ctrlPose[2][16] = {
         {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
         {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}

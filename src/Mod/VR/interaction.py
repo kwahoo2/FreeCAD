@@ -131,8 +131,22 @@ def set_mode(m):
         # leaving a builder/drag mode ends any active edit session so the edited
         # objects return to the async renderer's static batch
         _end_edit()
+        if mode is InteractMode.LINE_BUILDER:
+            _set_builder_ray(None)
     mode = m
     print("Interact mode:", mode)
+
+
+def _set_builder_ray(point):
+    """Hand the right-hand ray to the async renderer in builder modes: it stays
+    visible regardless of the trigger and clips at the given stage-space placement
+    point (with the hit sphere there). The placement point can be a snap point the
+    GPU pick cannot see (SoPointSet preview vertices). None clears the override.
+    No-op in the standard Coin renderer."""
+    try:
+        Gui.VR.setBuilderRay(point)
+    except Exception:
+        pass
 
 
 # --- picking ray visual (ported from controllerXR.add_picking_ray) ----------
@@ -271,6 +285,7 @@ def _notify_menu_content_changed():
 
 def notify_menu_opened():
     """Called by menus.py when the main menu opens: finish any open building."""
+    _set_builder_ray(None)
     if _ray is not None:
         _ray.hide()
     if _geo_prev is not None:
@@ -333,6 +348,11 @@ def _interact_line_builder(trig, just_pressed):
     else:
         point = origin + direction
         _ray.update(origin, direction)
+    # async renderer: the worker ray cannot see the SoPointSet snap vertices, so
+    # Python feeds the authoritative placement point -- the ray stays visible and
+    # clips exactly where the next point will land (also with the trigger up,
+    # matching the always-visible Coin ray of this mode)
+    _set_builder_ray((point.x, point.y, point.z))
     if just_pressed:
         _geo_prev.add_polyline_node(SbVec3f(point.x, point.y, point.z))
         docInter.add_polyline_point(scene_to_doc_pnt(point))
@@ -670,6 +690,7 @@ def _start():
     _started = True
     _prev_trig = 0.0
     _prev_pick_id = 0
+    _set_builder_ray(None)  # clear any stale builder-ray override
 
     _ray = pickingRay()
     root.addChild(_ray.get_scenegraph())

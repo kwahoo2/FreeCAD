@@ -347,6 +347,23 @@ void VRAsyncRenderer::setRayHit(int hand, const float point[3], bool valid)
     rayHitValid[hand] = valid;
 }
 
+void VRAsyncRenderer::setBuilderRay(const float point[3], bool valid)
+{
+    std::lock_guard<std::mutex> lock(batchMutex);
+    builderRayActive = valid;
+    if (valid) {
+        memcpy(builderRayPoint, point, sizeof(float) * 3);
+    }
+}
+
+void VRAsyncRenderer::getRayState(bool* visible, bool* clipped, float end[3])
+{
+    std::lock_guard<std::mutex> lock(batchMutex);
+    *visible = lastRayVisible;
+    *clipped = lastRayClipped;
+    memcpy(end, lastRayEnd, sizeof(float) * 3);
+}
+
 long VRAsyncRenderer::currentTriangleCount()
 {
     std::lock_guard<std::mutex> lock(batchMutex);
@@ -1788,6 +1805,8 @@ void VRAsyncRenderer::run()
                     bool visible;
                     float hit[3];
                     bool hitValid;
+                    bool builderActive = false;
+                    float builderPoint[3] = {};
                     {
                         std::lock_guard<std::mutex> lock(batchMutex);
                         memcpy(o, rayOrigin[h], sizeof(o));
@@ -1796,19 +1815,45 @@ void VRAsyncRenderer::run()
                         visible = rayVisible[h];
                         memcpy(hit, rayHit[h], sizeof(hit));
                         hitValid = rayHitValid[h];
+                        if (h == 1) {
+                            builderActive = builderRayActive;
+                            memcpy(builderPoint, builderRayPoint, sizeof(builderPoint));
+                        }
+                    }
+                    // builder-mode override (right hand): Python owns the ray -- it
+                    // stays visible regardless of the trigger and clips at the
+                    // placement point, which can be a snap point the GPU pick
+                    // cannot see (SoPointSet preview vertices)
+                    if (h == 1 && builderActive) {
+                        if (len <= 0.f) {
+                            len = 10.0f;
+                        }
+                        visible = true;
                     }
                     if (len <= 0.f || !visible) {
+                        if (h == 1) {
+                            std::lock_guard<std::mutex> lock(batchMutex);
+                            lastRayVisible = false;
+                            lastRayClipped = false;
+                        }
                         continue;
                     }
                     // the ray is clipped at the intersection point: for the right hand
-                    // a menu hit (rayHit, menuWin) wins over the GPU scene pick; on a
-                    // line hit the ray ends on the line itself
+                    // a menu hit (rayHit, menuWin) wins, then the builder-mode
+                    // placement point, then the GPU scene pick; on a line hit the ray
+                    // ends on the line itself
                     float ex, ey, ez;
                     bool clipped = false;
                     if (h == 1 && menuWin) {
                         ex = menuHitPoint[0];
                         ey = menuHitPoint[1];
                         ez = menuHitPoint[2];
+                        clipped = true;
+                    }
+                    else if (h == 1 && builderActive) {
+                        ex = builderPoint[0];
+                        ey = builderPoint[1];
+                        ez = builderPoint[2];
                         clipped = true;
                     }
                     else if (h == 1 && curPickId != 0) {
@@ -1850,6 +1895,15 @@ void VRAsyncRenderer::run()
                         gl.glDrawArrays(GL_TRIANGLES, 0, markerVertCount);
                         gl.glBindVertexArray(0);
                         gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, ident);
+                    }
+                    if (h == 1) {
+                        // diagnostic readback for Gui.VR.rayState()
+                        std::lock_guard<std::mutex> lock(batchMutex);
+                        lastRayVisible = true;
+                        lastRayClipped = clipped;
+                        lastRayEnd[0] = ex;
+                        lastRayEnd[1] = ey;
+                        lastRayEnd[2] = ez;
                     }
                 }
                 gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
