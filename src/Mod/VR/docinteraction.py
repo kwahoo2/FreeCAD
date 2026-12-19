@@ -889,6 +889,27 @@ def update_edit_transf(con_plac):
     return s_pnt
 
 
+def _valid_profile_subobjs(obj, sub_objs):
+    """Subelement names that actually exist on the profile object. find_add_body
+    can replace the profile object (a Draft wire face is converted to a sketch,
+    which has no Face* subelements); keeping stale subelement names produces an
+    invalid feature with a null shape, so fall back to the whole object."""
+    if sub_objs == [''] or not hasattr(obj, 'Shape'):
+        return sub_objs
+    shape = obj.Shape
+    if shape.isNull():
+        return ['']
+    sub = sub_objs[0]
+    try:
+        if sub.startswith('Face'):
+            return sub_objs if 1 <= int(sub[4:]) <= len(shape.Faces) else ['']
+        if sub.startswith('Edge'):
+            return sub_objs if 1 <= int(sub[4:]) <= len(shape.Edges) else ['']
+    except ValueError:
+        return ['']
+    return sub_objs
+
+
 def set_start_edit(con_plac, view):
     _notify_scene_changed()
     """con_plac: controller placement in document coordinates."""
@@ -926,7 +947,7 @@ def set_start_edit(con_plac, view):
             print(f"Pad failed, no object added to {body.Label}")
             return
         curr_feature_obj = body.newObject('PartDesign::Pad', 'Pad')
-        curr_feature_obj.Profile = (curr_obj, sub_objs)
+        curr_feature_obj.Profile = (curr_obj, _valid_profile_subobjs(curr_obj, sub_objs))
         curr_obj.ViewObject.Visibility = False
         curr_feature_obj.ViewObject.Visibility = True
     elif edit_mode == EditMode.POCKET:
@@ -943,7 +964,7 @@ def set_start_edit(con_plac, view):
         if curr_obj.getParentGeoFeatureGroup() is not body:
             add_obj_to_body(curr_obj, body)
         curr_feature_obj = body.newObject('PartDesign::Pocket', 'Pocket')
-        curr_feature_obj.Profile = (curr_obj, sub_objs)
+        curr_feature_obj.Profile = (curr_obj, _valid_profile_subobjs(curr_obj, sub_objs))
         curr_obj.ViewObject.Visibility = False
         curr_feature_obj.ViewObject.Visibility = True
     global edit_started
