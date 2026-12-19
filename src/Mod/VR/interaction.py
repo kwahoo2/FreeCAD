@@ -146,8 +146,10 @@ def set_mode(m):
         # leaving a builder/drag mode ends any active edit session so the edited
         # objects return to the async renderer's static batch
         _end_edit()
-        if mode in (InteractMode.LINE_BUILDER, InteractMode.DRAG_MODE):
-            _set_builder_ray(None)
+        # any mode that needs a Python-owned worker ray re-establishes it on
+        # the next tick; clear so modes without one (teleport, working plane,
+        # cube builder) do not inherit a stale override
+        _set_builder_ray(None)
     mode = m
     print("Interact mode:", mode)
 
@@ -466,6 +468,12 @@ def _interact_select_mode(trig, just_pressed, just_released):
             hover = _edit_menu.widget_by_tail(tail)
         if _edit_menu.set_hover(hover):
             _notify_menu_content_changed()
+    if just_pressed:
+        # trigger down: the worker ray returns to its normal trigger-held
+        # behavior (menu hit / GPU pick clip) -- the aiming override from
+        # trigger-up ticks must not persist and override the GPU pick clip;
+        # an edit drag re-establishes its own override on the next ticks
+        _set_builder_ray(None)
     if (_edit_menu is None or _edit_menu.is_hidden() or not docInter.has_obj()):
         # menu invisible: assume the user finished the last job and wants to
         # select a new object for editing
@@ -511,6 +519,12 @@ def _interact_select_mode(trig, just_pressed, just_released):
             if s_pnt is not None:
                 p_scene = doc_to_scene_pnt(s_pnt)
                 _ray.update(origin, direction, p_scene)
+                # async renderer: the edited feature is drawn live and excluded
+                # from the worker's static batch, so the GPU pick would clip the
+                # ray at random geometry behind it -- Python owns the ray during
+                # the drag and clips it at the edit point (same override as the
+                # drag mode)
+                _set_builder_ray((p_scene.x, p_scene.y, p_scene.z))
                 hp = head_scene_pose()
                 if hp is not None:
                     _geo_prev.update_hmd(SbRotation(hp[1].Q),
@@ -534,9 +548,23 @@ def _interact_select_mode(trig, just_pressed, just_released):
             set_status(docInter.get_selection_label())
             _notify_menu_content_changed()
     elif trig < 0.5:
+        # trigger up: aiming. Keep the worker ray visible via the Python-owned
+        # override (the Coin ray node is not drawn in the async renderer and
+        # the worker ray is trigger-gated): clip at the menu button under the
+        # ray, else at the aimed surface point, else 1 m ahead. Picking stays
+        # trigger-gated in the worker (raw ray length 0 -> no GPU pick).
         _ray.make_red()
-        if not menu_picked:
-            world_pick(origin, direction, max_dist=1.0)
+        if menu_picked:
+            end = App.Vector(menu_point[0], menu_point[1], menu_point[2])
+        else:
+            hit = world_pick(origin, direction, max_dist=1.0)
+            if hit:
+                p = hit["point"]
+                end = App.Vector(p[0], p[1], p[2])
+            else:
+                end = origin + direction * 1.0
+        _ray.update(origin, direction, end)
+        _set_builder_ray((end.x, end.y, end.z))
 
 
 def _interact_drag_mode(trig, just_pressed, just_released):
@@ -568,6 +596,12 @@ def _interact_drag_mode(trig, just_pressed, just_released):
             # ray instead and clips it at the grab point, which moves with the
             # object (same override mechanism as the line builder)
             _set_builder_ray((p_scene.x, p_scene.y, p_scene.z))
+        elif hit:
+            # grab missed: keep the worker ray visible and clipped at the
+            # aimed point (the override from the aiming ticks would otherwise
+            # go stale while the trigger is held)
+            p = hit["point"]
+            _set_builder_ray((p[0], p[1], p[2]))
     elif trig >= 0.5:
         _ray.show()
         _ray.update(origin, direction)
@@ -578,14 +612,22 @@ def _interact_drag_mode(trig, just_pressed, just_released):
             _set_builder_ray((p_scene.x, p_scene.y, p_scene.z))
     else:
         _end_edit()
-        # drag over: back to the trigger-gated worker ray
-        _set_builder_ray(None)
-        # trigger up: keep the ray visible (red) so the user can aim at the
-        # next object
+        # trigger up: keep the ray visible so the user can aim at the next
+        # object -- in the async renderer the Coin ray node is not drawn and
+        # the worker ray is trigger-gated, so Python owns the worker ray here
+        # too (same override as during the drag): it stays visible and clips
+        # at the aimed surface point. Picking stays trigger-gated in the
+        # worker (the raw ray length is 0, so the GPU pick does not run).
         _ray.make_red()
         _ray.show()
-        _ray.update(origin, direction)
-        world_pick(origin, direction, max_dist=1.0)
+        hit = world_pick(origin, direction, max_dist=1.0)
+        if hit:
+            p = hit["point"]
+            end = App.Vector(p[0], p[1], p[2])
+        else:
+            end = origin + direction * 1.0
+        _ray.update(origin, direction, end)
+        _set_builder_ray((end.x, end.y, end.z))
 
 
 def _interact_working_plane(trig, just_released=False):
