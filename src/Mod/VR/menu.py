@@ -207,6 +207,8 @@ class labelWidget:
 class coinMenu:
     def __init__(self, visible=False, name="VRMenu"):
         self.widget_list = []
+        self._hover_widget = None   # button currently highlighted by the ray
+        self._active_radio = None    # persistently selected radio-group button
         self.menu_sep = SoSeparator()
         # named so the async renderer can find the menu scenegraphs under the GUI root
         self.menu_sep.setName(name)
@@ -271,6 +273,7 @@ class coinMenu:
                     if isinstance(w, buttonWidget):
                         if (w.radio_group == radio_group):
                             w.select(False)
+                self._active_radio = widget
             widget.select(True)
         elif isinstance(widget, sliderWidget):
             # slider value = hit position along the background quad's local X axis
@@ -284,6 +287,35 @@ class coinMenu:
                 widget.set_value(coords[0])
         return widget
 
+    def widget_by_tail(self, tail):
+        """Side-effect-free widget lookup by picked tail node (no color/value
+        changes, unlike find_picked_widget)."""
+        for w in self.widget_list:
+            if w.get_widget_tail() == tail:
+                return w
+        return None
+
+    def set_hover(self, widget):
+        """Highlight the button under the ray (hover feedback). Only buttonWidget
+        gets a hover color; sliders are ignored. The persistent radio-group state
+        is preserved: leaving a radio button restores its active/inactive color.
+        Returns True when any color changed (the async renderer then needs
+        menuContentChanged() to re-extract the menu batches)."""
+        if widget is not None and not isinstance(widget, buttonWidget):
+            widget = None
+        if widget is self._hover_widget:
+            return False
+        old = self._hover_widget
+        self._hover_widget = widget
+        if old is not None:
+            if old.radio_group > 0:
+                old.select(old is self._active_radio)
+            else:
+                old.select(False)
+        if widget is not None:
+            widget.select(True)
+        return True
+
     def select_widget_by_name(self, name, value=0):
         widget = None
         for w in self.widget_list:
@@ -296,11 +328,14 @@ class coinMenu:
                     if isinstance(w, buttonWidget):
                         if (w.radio_group == radio_group):
                             w.select(False)
+                self._active_radio = widget
             widget.select(True)
         elif isinstance(widget, sliderWidget):
             widget.set_value(value)
 
     def deselect_all_buttons(self):
+        self._hover_widget = None
+        self._active_radio = None
         for w in self.widget_list:
             if isinstance(w, buttonWidget):
                 w.select(False)

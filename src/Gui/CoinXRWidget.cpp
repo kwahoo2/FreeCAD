@@ -478,29 +478,6 @@ void CoinXRWidget::renderXrFrame()
                     asyncRenderer->setWorldMatrix(m);
                     memcpy(vrWorldM, m, sizeof(float) * 16);
                 }
-                // selection ray from the right controller only, in stage space (the
-                // worker draws it with identity world); direction = controller -Z.
-                // Both the drawn ray and the GPU picking (id pass, hit sphere,
-                // preselection) are active only while the right trigger is held.
-                {
-                    const SbVec3f p = conTrans[1]->translation.getValue();
-                    const SbRotation r = conRotat[1]->rotation.getValue();
-                    SbVec3f d;
-                    r.multVec(SbVec3f(0.0f, 0.0f, -1.0f), d);
-                    const float o[3] = {p[0], p[1], p[2]};
-                    const float dv[3] = {d[0], d[1], d[2]};
-                    float trigger = 0.f;
-                    {
-                        std::lock_guard<std::mutex> lock(vrMutex);
-                        const auto it = vrSnapshot.controllers[1].analogActions.find("trigger");
-                        if (it != vrSnapshot.controllers[1].analogActions.end()) {
-                            trigger = it->second;
-                        }
-                    }
-                    const bool trig = trigger >= 0.5f;
-                    asyncRenderer->setRay(1, o, dv, trig ? 10.0f : 0.0f);
-                    asyncRenderer->setRayVisible(1, trig);
-                }
                 // controller poses in stage space, column-major (transpose of the
                 // Coin row-vector matrix built from rotation + translation)
                 for (int i = 0; i < 2; i++) {
@@ -579,10 +556,20 @@ void CoinXRWidget::renderXrFrame()
                 asyncRenderer->setHelperScene(vrPickSep);
                 if (asyncFrames % 2 == 0)
                     asyncRenderer->extractHelpers();
-                // primary-hand ray (menu interaction) mirrors the secondary-hand one
-                {
-                    const SbVec3f p = conTrans[0]->translation.getValue();
-                    const SbRotation r = conRotat[0]->rotation.getValue();
+                // selection rays for both hands, in stage space (the worker draws
+                // them with identity world); direction = controller -Z. The drawn
+                // ray, the GPU picking (id pass, hit sphere, preselection) and the
+                // menu pick are active only while that hand's trigger is held.
+                // The worker's id pass only covers the document scene, so menu hits
+                // are found here on the main thread (same SoRayPickAction the Python
+                // menu logic uses) and handed to the worker, which clips the ray at
+                // the menu and draws the hit sphere there. Only the menu scenegraphs
+                // are picked -- the GUI root also holds the Coin picking ray (a line
+                // lying exactly on the ray) and the controller models, which would
+                // produce bogus hits at random distances along the ray
+                for (int h = 0; h < 2; h++) {
+                    const SbVec3f p = conTrans[h]->translation.getValue();
+                    const SbRotation r = conRotat[h]->rotation.getValue();
                     SbVec3f d;
                     r.multVec(SbVec3f(0.0f, 0.0f, -1.0f), d);
                     const float o[3] = {p[0], p[1], p[2]};
@@ -590,20 +577,14 @@ void CoinXRWidget::renderXrFrame()
                     float trigger = 0.f;
                     {
                         std::lock_guard<std::mutex> lock(vrMutex);
-                        const auto it = vrSnapshot.controllers[0].analogActions.find("trigger");
-                        if (it != vrSnapshot.controllers[0].analogActions.end())
+                        const auto it = vrSnapshot.controllers[h].analogActions.find("trigger");
+                        if (it != vrSnapshot.controllers[h].analogActions.end()) {
                             trigger = it->second;
+                        }
                     }
                     const bool trig = trigger >= 0.5f;
-                    asyncRenderer->setRay(0, o, dv, trig ? 10.0f : 0.0f);
-                    asyncRenderer->setRayVisible(0, trig);
-                    // the worker's id pass only covers the document scene; for the menu
-                    // ray the hit is found here on the main thread (same SoRayPickAction
-                    // the Python menu logic uses) so the worker can clip the ray and
-                    // draw the hit sphere at the menu. Only the menu scenegraphs are
-                    // picked -- the GUI root also holds the Coin picking ray (a line
-                    // lying exactly on the ray) and the controller models, which would
-                    // produce bogus hits at random distances along the ray
+                    asyncRenderer->setRay(h, o, dv, trig ? 10.0f : 0.0f);
+                    asyncRenderer->setRayVisible(h, trig);
                     float hit[3] = {0.f, 0.f, 0.f};
                     bool hasHit = false;
                     float bestDist = 0.f;
@@ -627,7 +608,7 @@ void CoinXRWidget::renderXrFrame()
                             }
                         }
                     }
-                    asyncRenderer->setRayHit(0, hit, hasHit);
+                    asyncRenderer->setRayHit(h, hit, hasHit);
                 }
                 if (asyncFrames == 0) {
                     // hand the scene to the extractor thread: it publishes geometry

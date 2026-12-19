@@ -260,6 +260,15 @@ def set_status(text):
         _status_label.set_text(text)
 
 
+def _notify_menu_content_changed():
+    """Async renderer: re-extract the menu scenegraphs so color/text changes
+    become visible in VR; no-op in the standard Coin renderer."""
+    try:
+        Gui.VR.menuContentChanged()
+    except Exception:
+        pass
+
+
 def notify_menu_opened():
     """Called by menus.py when the main menu opens: finish any open building."""
     if _ray is not None:
@@ -370,6 +379,7 @@ def process_edit_selection(widget):
     if widget is None or _edit_menu is None:
         return
     name = widget.name
+    App.Console.PrintMessage("VR edit menu: %s\n" % name)
     if name == "close_button":
         _edit_menu.hide_menu()
         _edit_menu.close_button.select(False)
@@ -391,6 +401,8 @@ def process_edit_selection(widget):
         docInter.deselect_body()
         _edit_menu.deselect_body_button.select(False)
     set_status(docInter.get_selection_label())
+    # button colors changed: the async renderer must re-extract the menu batches
+    _notify_menu_content_changed()
 
 
 def _interact_select_mode(trig, just_pressed, just_released):
@@ -408,6 +420,14 @@ def _interact_select_mode(trig, just_pressed, just_released):
     if _edit_menu is not None:
         menu_picked, tail, tex, menu_point = _pick_menu(
             _edit_menu.get_menu_scenegraph(), origin, direction)
+        # hover feedback: light up the button under the ray so the user sees
+        # what a trigger release would activate (and that the ray actually hits
+        # the menu instead of the geometry behind it)
+        hover = None
+        if menu_picked and not _edit_menu.is_hidden():
+            hover = _edit_menu.widget_by_tail(tail)
+        if _edit_menu.set_hover(hover):
+            _notify_menu_content_changed()
     if (_edit_menu is None or _edit_menu.is_hidden() or not docInter.has_obj()):
         # menu invisible: assume the user finished the last job and wants to
         # select a new object for editing
@@ -468,6 +488,7 @@ def _interact_select_mode(trig, just_pressed, just_released):
             _edit_menu.deselect_all_buttons()
             _edit_menu.hide_menu()
             set_status(docInter.get_selection_label())
+            _notify_menu_content_changed()
     elif trig < 0.5:
         _ray.make_red()
         if not menu_picked:

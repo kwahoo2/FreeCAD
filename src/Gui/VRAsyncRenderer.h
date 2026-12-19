@@ -55,7 +55,8 @@ public:
     // visibility of the drawn ray only (picking still uses the full ray length)
     void setRayVisible(int hand, bool visible);
     // main-thread pick result on the GUI helpers (menus): the worker clips the
-    // ray at this point and draws the hit sphere there
+    // ray at this point and draws the hit sphere there; for the right hand a
+    // menu hit wins over the GPU scene pick while the trigger is held
     void setRayHit(int hand, const float point[3], bool valid);
     // controller model (Inventor .iv) extracted once, drawn per hand at ctrlPose;
     // pose is a stage-space matrix, column-major

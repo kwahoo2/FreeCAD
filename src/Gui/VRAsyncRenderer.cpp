@@ -1537,6 +1537,11 @@ void VRAsyncRenderer::run()
         gl.glUniformMatrix4fv(uWorld, 1, GL_FALSE, wm);
         frameNo++;
 
+        // Right hand vs menus, resolved every frame after the pick block below:
+        // true when the main-thread menu pick wins over the GPU scene pick
+        bool menuWin = false;
+        float menuHitPoint[3] = {0.f, 0.f, 0.f};
+
         // GPU pick: orthographic camera attached to the right-hand ray; the center
         // pixel of the id buffer lies exactly on the ray
         {
@@ -1713,14 +1718,28 @@ void VRAsyncRenderer::run()
             geomNew = false;
             {
                 std::lock_guard<std::mutex> lock(batchMutex);
-                lastPickId = curPickId;
+                // A main-thread menu pick (rayHit[1]) wins unconditionally for the
+                // right hand while the trigger is held: the menu is a UI element
+                // floating at the controller, so when the ray hits it, the ray clips
+                // at the menu, the marker sits on it, the scene preselection
+                // highlight is suppressed and the scene pick is reported as "no
+                // hit". Without this, nearby scene edges (the line pick has a lateral
+                // tolerance and priority over faces) would steal the ray before it
+                // reaches the menu buttons.
+                if (rayHitValid[1] && len > 0.f) {
+                    menuWin = true;
+                    menuHitPoint[0] = rayHit[1][0];
+                    menuHitPoint[1] = rayHit[1][1];
+                    menuHitPoint[2] = rayHit[1][2];
+                }
+                lastPickId = menuWin ? 0 : curPickId;
                 memcpy(lastPickPoint, curPickPoint, sizeof(curPickPoint));
                 memcpy(lastPickNormal, curPickNormal, sizeof(curPickNormal));
             }
             // the id pass clears with (0,0,0,0) and unbinds the program; restore both
             gl.glClearColor(0.0f, 0.0f, 0.8f, 1.0f);
             gl.glUseProgram(prog);
-            gl.glUniform1ui(uHighlightId, highlightEnabled.load() ? curPickId : 0u);
+            gl.glUniform1ui(uHighlightId, highlightEnabled.load() && !menuWin ? curPickId : 0u);
         }
 
         const int halfW = width / 2;
@@ -1781,12 +1800,18 @@ void VRAsyncRenderer::run()
                     if (len <= 0.f || !visible) {
                         continue;
                     }
-                    // the ray is clipped at the intersection point: the GPU scene pick
-                    // for the right hand, the main-thread menu pick (rayHit) for the
-                    // left hand; on a line hit the ray ends on the line itself
+                    // the ray is clipped at the intersection point: for the right hand
+                    // a menu hit (rayHit, menuWin) wins over the GPU scene pick; on a
+                    // line hit the ray ends on the line itself
                     float ex, ey, ez;
                     bool clipped = false;
-                    if (h == 1 && curPickId != 0) {
+                    if (h == 1 && menuWin) {
+                        ex = menuHitPoint[0];
+                        ey = menuHitPoint[1];
+                        ez = menuHitPoint[2];
+                        clipped = true;
+                    }
+                    else if (h == 1 && curPickId != 0) {
                         ex = curPickPoint[0];
                         ey = curPickPoint[1];
                         ez = curPickPoint[2];
