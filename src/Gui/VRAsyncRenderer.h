@@ -58,6 +58,10 @@ public:
     // scale when the generation is swapped in.
     void setCurrentModelScale(float s) { currentModelScale.store(s); }
     void setPendingBakedScale(float s) { pendingBakedScale.store(s); }
+    // AR passthrough: clear to transparent black instead of the opaque VR
+    // background so the camera image shows through (additive: black adds
+    // nothing; alpha blend: background alpha stays 0)
+    void setARMode(bool on) { arMode.store(on); }
     // true while the extractor thread is still pulling leaves (covers the
     // progressive first load, which sceneBusy() does not -- it only tracks the
     // double-buffered re-extractions)
@@ -201,6 +205,7 @@ private:
     std::atomic<float> currentModelScale {0.001f};   // scale the user currently sees
     std::atomic<float> bakedModelScale {0.001f};     // scale of the displayed batch
     std::atomic<float> pendingBakedScale {0.001f};   // scale the in-flight generation bakes
+    std::atomic<bool> arMode {false};                // AR passthrough background
     float rayOrigin[2][3] = {};
     float rayDir[2][3] = {};
     float rayLen[2] = {0.f, 0.f};

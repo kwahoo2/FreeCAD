@@ -239,6 +239,12 @@ private:
     xr::Instance instance;
     xr::SystemId systemId;
     xr::Session session;
+    // environment blend mode selected at session start (see
+    // selectEnvironmentBlendMode): opaque VR, or an AR passthrough mode
+    // (alpha blend / additive) when the runtime offers one and the
+    // AR_Mode preference allows it
+    xr::EnvironmentBlendMode xrBlendMode{ xr::EnvironmentBlendMode::Opaque };
+    bool arSessionActive = false;
     xr::FrameState frameState;
     xr::ActionSet actionSet;
     xr::Action poseAction, xLeverAction, yLeverAction, grabAction;
@@ -265,6 +271,7 @@ private:
     void prepareXrInstance();
     void prepareXrSystem();
     void prepareXrSession();
+    void selectEnvironmentBlendMode();
     void prepareXrSwapchain();
     void prepareXrCompositionLayers();
     void prepareControls();

@@ -353,6 +353,9 @@ void CoinXRWidget::createXrFramebuffers()
 
         asyncRenderer = new VRAsyncRenderer();
         asyncRenderer->setShareContext(xrContext);
+        // AR passthrough: the worker clears to transparent black instead of
+        // the opaque VR background so the camera image shows through
+        asyncRenderer->setARMode(arSessionActive);
         // resolve picked primitive groups to the document object label at extraction
         // time (the picked path is only valid during traversal, so it is not stored)
         asyncRenderer->setPathLabelResolver(
@@ -784,13 +787,17 @@ void CoinXRWidget::renderXrFrame()
             // Force alpha to 1 (alpha-only clear, RGB untouched): Coin clears the scene with
             // alpha 0 (SoSceneManager::setBackgroundColor uses SbColor4f(color, 0)) and the
             // resolve below copies alpha into the swapchain image / mirror texture.
-            if (asyncRenderer) {
-                glBindFramebuffer(GL_FRAMEBUFFER, fboAsyncRead);
+            // Skipped in AR sessions: alpha blend needs the background alpha to stay 0
+            // so the passthrough camera image shows through (additive ignores alpha).
+            if (!arSessionActive) {
+                if (asyncRenderer) {
+                    glBindFramebuffer(GL_FRAMEBUFFER, fboAsyncRead);
+                }
+                glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+                glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             }
-            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
-            glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
-            glClear(GL_COLOR_BUFFER_BIT);
-            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
             // resolve the MSAA framebuffer into the swapchain image
             glBindFramebuffer(GL_FRAMEBUFFER, fbo.id);
@@ -1052,8 +1059,53 @@ void CoinXRWidget::prepareXrSystem()
 
     graphicsRequirements = instance.getOpenGLGraphicsRequirementsKHR(systemId, dispatch);
 }
+void CoinXRWidget::selectEnvironmentBlendMode()
+{
+    // AR passthrough (same approach as the freecad-xr-workbench): the runtime
+    // must offer an AR blend mode -- alpha blend (prefered, needs the alpha
+    // channel) or additive (black renders as transparent). The AR_Mode
+    // preference is tri-state: -1/unset = auto (on only when an AR blend mode
+    // is available), 0 = off, 1 = force on (falls back to opaque VR with a
+    // warning when the runtime cannot do AR).
+    const auto modes = instance.enumerateEnvironmentBlendModesToVector(
+        systemId, xr::ViewConfigurationType::PrimaryStereo);
+    const bool hasAlpha = std::find(modes.begin(), modes.end(),
+                                    xr::EnvironmentBlendMode::AlphaBlend) != modes.end();
+    const bool hasAdditive = std::find(modes.begin(), modes.end(),
+                                       xr::EnvironmentBlendMode::Additive) != modes.end();
+    const int pref = vrPrefs()->GetInt("AR_Mode", -1);
+    const bool wantAR = pref < 0 ? (hasAlpha || hasAdditive) : (pref > 0);
+    // spec: the mode passed to xrEndFrame must be one of the enumerated
+    // values -- fall back within the list, not to a hardcoded Opaque
+    const bool hasOpaque = std::find(modes.begin(), modes.end(),
+                                     xr::EnvironmentBlendMode::Opaque) != modes.end();
+    xrBlendMode = hasOpaque ? xr::EnvironmentBlendMode::Opaque
+                            : (modes.empty() ? xr::EnvironmentBlendMode::Opaque : modes[0]);
+    arSessionActive = false;
+    if (wantAR && hasAlpha) {
+        xrBlendMode = xr::EnvironmentBlendMode::AlphaBlend;
+        arSessionActive = true;
+    }
+    else if (wantAR && hasAdditive) {
+        xrBlendMode = xr::EnvironmentBlendMode::Additive;
+        arSessionActive = true;
+    }
+    else if (wantAR) {
+        qWarning("CoinXRWidget: AR mode requested but the runtime offers no AR blend mode"
+                 " (alpha blend / additive); falling back to opaque VR");
+    }
+    qWarning("CoinXRWidget: %d environment blend mode(s) available, selected: %s",
+             static_cast<int>(modes.size()),
+             arSessionActive
+                 ? (xrBlendMode == xr::EnvironmentBlendMode::AlphaBlend
+                        ? "alpha blend (AR passthrough)"
+                        : "additive (AR passthrough)")
+                 : "opaque (VR)");
+}
+
 void CoinXRWidget::prepareXrSession()
 {
+    selectEnvironmentBlendMode();
     xr::SessionCreateInfo sci{ {}, systemId };
 
 #if defined XR_USE_PLATFORM_WIN32
@@ -1197,8 +1249,32 @@ void CoinXRWidget::prepareXrSession()
 }
 void CoinXRWidget::prepareXrSwapchain()
 {
+        // spec: the swapchain format must be chosen from
+        // xrEnumerateSwapchainFormats. GL_SRGB8_ALPHA8 (sRGB + alpha) stays
+        // the preference -- it is what the rendering assumes and it carries
+        // the alpha channel AR alpha blending needs. When the runtime does
+        // not offer it, AR sessions fall back to another alpha-capable
+        // format, otherwise the first enumerated one is used.
+        const auto formats = session.enumerateSwapchainFormatsToVector();
+        const auto hasFormat = [&](int64_t f) {
+            return std::find(formats.begin(), formats.end(), f) != formats.end();
+        };
+        int64_t format = static_cast<int64_t>(GL_SRGB8_ALPHA8);
+        if (!hasFormat(format)) {
+            format = formats.empty() ? static_cast<int64_t>(GL_SRGB8_ALPHA8) : formats[0];
+            if (arSessionActive) {
+                for (int64_t f : { static_cast<int64_t>(GL_RGBA8),
+                                   static_cast<int64_t>(GL_RGBA16F),
+                                   static_cast<int64_t>(GL_RGB10_A2) }) {
+                    if (hasFormat(f)) {
+                        format = f;
+                        break;
+                    }
+                }
+            }
+        }
         swapchainCreateInfo.usageFlags = xr::SwapchainUsageFlagBits::TransferDst;
-        swapchainCreateInfo.format = static_cast<int64_t>(GL_SRGB8_ALPHA8);
+        swapchainCreateInfo.format = format;
         swapchainCreateInfo.sampleCount = 1;
         swapchainCreateInfo.arraySize = 1;
         swapchainCreateInfo.faceCount = 1;
@@ -1212,6 +1288,13 @@ void CoinXRWidget::prepareXrSwapchain()
 void CoinXRWidget::prepareXrCompositionLayers()
 {
     //session.getReferenceSpaceBoundsRect(xr::ReferenceSpaceType::Local, bounds);
+    // spec: without XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT the
+    // runtime ignores the layer's alpha channel and treats the layer as
+    // opaque -- alpha-blend passthrough would not show the camera image.
+    // (Additive blend ignores alpha by definition, so the flag is only
+    // needed for alpha blend.)
+    if (arSessionActive && xrBlendMode == xr::EnvironmentBlendMode::AlphaBlend)
+        projectionLayer.layerFlags = xr::CompositionLayerFlagBits::BlendTextureSourceAlpha;
     projectionLayer.viewCount = 2;
     projectionLayer.views = projectionLayerViews.data();
     layersPointers.push_back(&projectionLayer);
@@ -1532,7 +1615,11 @@ void CoinXRWidget::prepareScene()
     m_sceneManager->getGLRenderAction()->setTransparencyType(SoGLRenderAction::BLEND);
     vpReg = SbViewportRegion(static_cast<short>(m_nRenderWidth), static_cast<short>(m_nRenderHeight));
     m_sceneManager->setViewportRegion(vpReg);
-    m_sceneManager->setBackgroundColor(SbColor(.0f, .0f, .8f));
+    // AR passthrough: black background -- additive blend treats black as
+    // transparent and alpha blend ignores the RGB of alpha-0 pixels (Coin
+    // clears with alpha 0), so the real world shows through in both modes
+    m_sceneManager->setBackgroundColor(arSessionActive ? SbColor(.0f, .0f, .0f)
+                                                       : SbColor(.0f, .0f, .8f));
 
     hmdrot = SbRotation(0.0f, 0.0f, 0.0f, 0.0f);
     hmdpos = SbVec3f(0.0f, 0.0f, 0.0f);
@@ -2165,7 +2252,7 @@ std::vector<long> CoinXRWidget::vrTriStats()
 
 void CoinXRWidget::endXrFrame()
 {
-    xr::FrameEndInfo frameEndInfo(frameState.predictedDisplayTime, xr::EnvironmentBlendMode::Opaque, 0, nullptr);
+    xr::FrameEndInfo frameEndInfo(frameState.predictedDisplayTime, xrBlendMode, 0, nullptr);
     if (frameState.shouldRender) {
         for_each_side_index([&](uint32_t eyeIndex) {
             auto& layerView = projectionLayerViews[eyeIndex];

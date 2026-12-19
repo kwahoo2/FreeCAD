@@ -67,6 +67,17 @@ class VRPreferencesPage:
         self.form.mirrEnblCheckBox.setChecked(True)
         form.addRow(self.form.mirrEnblCheckBox)
 
+        # tri-state: unchecked = off, partially checked = auto (default:
+        # on only when the XR runtime offers an AR blend mode), checked = force on
+        self.form.arModeCheckBox = QCheckBox("AR mode (passthrough)")
+        self.form.arModeCheckBox.setTristate(True)
+        self.form.arModeCheckBox.setToolTip(
+            "Auto (default): AR passthrough is enabled only when the XR runtime "
+            "offers an AR blend mode (alpha blend or additive).\n"
+            "Checked: force AR on (falls back to VR when unsupported).\n"
+            "Unchecked: always plain VR.")
+        form.addRow(self.form.arModeCheckBox)
+
     def saveSettings(self):
         pref = preferences()
         pref.SetInt("LinearSpeed", self.form.linearSpeedSlider.value())
@@ -80,6 +91,10 @@ class VRPreferencesPage:
         pref.SetInt("DirectionalLightIntesity", self.form.dirLiSlider.value())
         pref.SetInt("MSAA", MSAA_VALUES[self.form.msaaComboBox.currentIndex()])
         pref.SetBool("MirrorEnable", self.form.mirrEnblCheckBox.isChecked())
+        ar_state = self.form.arModeCheckBox.checkState()
+        from PySide6.QtCore import Qt
+        pref.SetInt("AR_Mode", -1 if ar_state == Qt.PartiallyChecked
+                    else (1 if ar_state == Qt.Checked else 0))
 
     def loadSettings(self):
         pref = preferences()
@@ -98,3 +113,8 @@ class VRPreferencesPage:
             MSAA_VALUES.index(pref.GetInt("MSAA", 8))
             if pref.GetInt("MSAA", 8) in MSAA_VALUES else 3)
         self.form.mirrEnblCheckBox.setChecked(pref.GetBool("MirrorEnable", True))
+        from PySide6.QtCore import Qt
+        ar_mode = pref.GetInt("AR_Mode", -1)
+        self.form.arModeCheckBox.setCheckState(
+            Qt.PartiallyChecked if ar_mode < 0
+            else (Qt.Checked if ar_mode > 0 else Qt.Unchecked))
