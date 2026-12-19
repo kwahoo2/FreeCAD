@@ -219,7 +219,7 @@ private:
     bool windowFbSrgb{ false };  // default framebuffer color encoding of the preview widget
     int msaaSamples = 8;
     bool mirrorEnabled = true;
-    class VRAsyncRenderer* asyncRenderer = nullptr;  // async-render PoC (VR_ASYNC_RENDER=1)
+    class VRAsyncRenderer* asyncRenderer = nullptr;  // async renderer (on by default, VR_ASYNC_RENDER=0 disables)
     std::vector<std::pair<SoNode*, int>> asyncMenuNodes;  // menu scenegraph -> renderer menu index
     GLuint asyncTex{ 0 };      // shared color texture: worker renders into it, main blits from it
     GLuint asyncDepthTex{ 0 }; // shared depth-stencil texture: worker writes it, the main
