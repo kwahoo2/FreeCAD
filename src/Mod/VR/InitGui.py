@@ -20,7 +20,7 @@ import FreeCADGui as Gui
 
 
 def vr_active():
-    """True while the built-in VR (FreeCAD-XR) view is running."""
+    """True while the built-in Virtual Reality view is running."""
     return bool(Gui.VR.isActive())
 
 

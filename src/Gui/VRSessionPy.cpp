@@ -66,7 +66,7 @@ void VRSessionPy::init_type()
         "isActive() -> bool\n"
         "--\n"
         "\n"
-        "True while a VR session is running (the FreeCAD-XR view is open).");
+        "True while a VR session is running (the Virtual Reality view is open).");
 
     add_varargs_method(
         "headPose",
@@ -226,6 +226,24 @@ void VRSessionPy::init_type()
         "Diagnostic readback of the right-hand ray as last drawn by the async\\n"
         "renderer: {'visible': bool, 'clipped': bool, 'end': (x, y, z)}.\\n"
         "None in the standard Coin renderer or when VR is off.");
+
+    add_varargs_method(
+        "setModelScale",
+        &VRSessionPy::setModelScale,
+        "setModelScale(sf)\\n"
+        "--\\n"
+        "\\n"
+        "Set the workplace model scale (mm -> m, default 0.001 = real scale).\\n"
+        "The async renderer re-extracts the scene because the scale is baked\\n"
+        "into the extracted vertices. No-op when VR is off.");
+
+    add_varargs_method(
+        "modelScale",
+        &VRSessionPy::modelScale,
+        "modelScale() -> float\\n"
+        "--\\n"
+        "\\n"
+        "Current workplace model scale (mm -> m, default 0.001).");
 
     add_varargs_method(
         "pickRoot",
@@ -834,6 +852,28 @@ Py::Object VRSessionPy::rayState(const Py::Tuple&)
     dict.setItem("clipped", Py::Boolean(clipped));
     dict.setItem("end", vec3ToTuple(SbVec3f(end[0], end[1], end[2])));
     return dict;
+}
+
+Py::Object VRSessionPy::setModelScale(const Py::Tuple& args)
+{
+    if (args.size() != 1) {
+        throw Py::ValueError("setModelScale(sf) expected");
+    }
+    double sf = PyFloat_AsDouble(args[0].ptr());
+    CoinXRWidget* w = activeVrWidget();
+    if (w) {
+        w->vrSetModelScale(static_cast<float>(sf));
+    }
+    return Py::None();
+}
+
+Py::Object VRSessionPy::modelScale(const Py::Tuple&)
+{
+    CoinXRWidget* w = activeVrWidget();
+    if (!w) {
+        return Py::Float(0.001);
+    }
+    return Py::Float(w->vrModelScale());
 }
 
 Py::Object VRSessionPy::guiRoot(const Py::Tuple&)

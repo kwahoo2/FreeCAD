@@ -2135,7 +2135,7 @@ StdCmdViewXR::StdCmdViewXR()
   : Command("Std_ViewXR")
 {
     sGroup        = QT_TR_NOOP("Standard-View");
-    sMenuText     = QT_TR_NOOP("FreeCAD-XR");
+    sMenuText     = QT_TR_NOOP("Virtual Reality");
     sToolTipText  = QT_TR_NOOP("Extend the FreeCAD 3D Window to an OpenXR headset");
     sWhatsThis    = "Std_ViewXR";
     sStatusTip    = QT_TR_NOOP("Extend the FreeCAD 3D Window to an OpenXR headset");

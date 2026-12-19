@@ -171,6 +171,21 @@ def _process_menu_selection(widget):
     elif name == "rot_speed_slider":
         locomotion.user_rot_speed = widget.value
         prefs.SetInt("RotationalSpeed", round(widget.value * 100))
+    elif name == "scale_slider":
+        # slider value 0.1 = 0.001 = real scale (mm -> m), workbench convention
+        sf = widget.value / 100
+        try:
+            Gui.VR.setModelScale(sf)
+        except Exception:
+            pass
+    elif name == "scale_reset_button":
+        sf = 0.001
+        try:
+            Gui.VR.setModelScale(sf)
+        except Exception:
+            pass
+        _con_menu.select_widget_by_name("scale_slider", sf * 100)
+        _con_menu.scale_reset_button.select(False)
     elif name == "teleport_mode_button":
         interaction.set_mode(interaction.InteractMode.TELEPORT)
         interaction.set_status("Pick teleport destination")
@@ -223,6 +238,11 @@ def _read_preferences():
     _con_menu.lock_floor_button.select(locomotion.lock_to_floor)
     _con_menu.select_widget_by_name("lin_speed_slider", locomotion.user_mov_speed)
     _con_menu.select_widget_by_name("rot_speed_slider", locomotion.user_rot_speed)
+    # scale slider shows the current workplace scale (0.1 = 0.001 = real scale)
+    try:
+        _con_menu.select_widget_by_name("scale_slider", Gui.VR.modelScale() * 100)
+    except Exception:
+        _con_menu.select_widget_by_name("scale_slider", 0.1)
     _con_menu.select_widget_by_name("teleport_mode_button")
     _notify_menu_content_changed()
 

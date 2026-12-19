@@ -1911,6 +1911,28 @@ void CoinXRWidget::vrSetGizmoVisible(bool visible)
     }
 }
 
+void CoinXRWidget::vrSetModelScale(float sf)
+{
+    if (sf <= 0.f) {
+        return;
+    }
+    if (modelScaleNode) {
+        modelScaleNode->scaleFactor.setValue(sf, sf, sf);
+    }
+    // the scale is baked into the extracted vertices: re-extract the scene
+    if (asyncRenderer) {
+        asyncRenderer->sceneContentChanged();
+    }
+}
+
+float CoinXRWidget::vrModelScale() const
+{
+    if (modelScaleNode) {
+        return modelScaleNode->scaleFactor.getValue()[0];
+    }
+    return 0.001f;
+}
+
 // resolve the document object whose view-provider root node appears in the picked
 // path -- the same object SoRayPickAction-based code reports via the picked path
 static std::string objectLabelForPath(SoPath* path)

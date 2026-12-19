@@ -79,6 +79,8 @@ public:
     Py::Object setPickHighlightEnabled(const Py::Tuple&); // enable/disable the preselection highlight (async renderer)
     Py::Object setBuilderRay(const Py::Tuple&);   // setBuilderRay(point or None): Python-owned right-hand ray (async renderer)
     Py::Object rayState(const Py::Tuple&);        // rayState() -> {'visible': bool, 'clipped': bool, 'end': (x,y,z)} (async renderer)
+    Py::Object setModelScale(const Py::Tuple&);   // setModelScale(sf): workplace mm->m scale (menu scale slider)
+    Py::Object modelScale(const Py::Tuple&);      // modelScale() -> float
     Py::Object setControllerGizmosVisible(const Py::Tuple&); // setControllerGizmosVisible(bool)
     Py::Object overlayDockNames(const Py::Tuple&);   // overlayDockNames() -> [str]
     Py::Object overlayAdd(const Py::Tuple&);         // overlayAdd(name) -> index

@@ -406,6 +406,20 @@ class mainCoinMenu(coinMenu):
             SbVec3f(0.0, 0.2, -0.3), SbRotation())
         self.widget_list.append(self.rot_speed_slider)
 
+        # model scale (mm -> m): slider value 0.1 = 0.001 = real scale,
+        # same convention as the freecad-xr workbench
+        self.scale_slider = sliderWidget(
+            "scale_slider", "Model Scale")
+        self.scale_slider.set_location(
+            SbVec3f(0.0, 0.25, -0.3), SbRotation())
+        self.widget_list.append(self.scale_slider)
+
+        self.scale_reset_button = buttonWidget(
+            "scale_reset_button", "Reset Scale", 0, 0.2)
+        self.scale_reset_button.set_location(
+            SbVec3f(0.25, 0.25, -0.3), SbRotation())
+        self.widget_list.append(self.scale_reset_button)
+
         # buttons in radio group 2 (interaction modes of the secondary hand)
         self.teleport_mode_button = buttonWidget(
             "teleport_mode_button", "Teleport Mode", 2, 0.2)

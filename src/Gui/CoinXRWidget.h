@@ -154,6 +154,7 @@ class CoinXRWidget  : public QOpenGLWidget , protected QOpenGLFunctions_4_5_Core
     SoSeparator *rootScene[2];
     SoFrustumCamera *camera[2];
     SoNode *scene;
+    SoScale *modelScaleNode = nullptr;  // workplace mm->m scale (viewer subclass)
     SoSeparator *wSep;
     SoTranslation *camTrans[2];
     SoGroup *cGrp[2];
@@ -352,6 +353,13 @@ public:
     SoSeparator* vrGuiRoot() { return xrSessionStarted ? conMenuSep : nullptr; }
     class VRAsyncRenderer* asyncRendererPtr() { return asyncRenderer; }
     SoSeparator* vrPickRoot() { return xrSessionStarted ? vrPickSep : nullptr; }
+    // model scale node (mm -> m) of the XR workplace, owned by the viewer
+    // subclass; the menu scale slider changes it via vrSetModelScale()
+    void vrSetModelScaleNode(SoScale* node) { modelScaleNode = node; }
+    // set the model scale (mm -> m); the async renderer re-extracts the scene
+    // because the scale is baked into the extracted vertices
+    void vrSetModelScale(float sf);
+    float vrModelScale() const;
     // show/hide the fallback cube controller gizmos (hidden when real controller
     // models are drawn from Python)
     void vrSetGizmoVisible(bool visible);

@@ -18,10 +18,11 @@ interaction hand; its trigger drives the active InteractMode:
 All of this runs through Gui.VR events/state at INTERNAL_PRIORITY, so user
 scripts (priority 0) can steal any event.
 
-Coordinate systems: the XR scene graph applies rotation X(-90deg) + scale
-0.001 to the document scene (View3DInventorXRViewer's "workplace", same as the
-workbench's doc_xr_transform), so scene (wSep) coords relate to document
-(mm) coords as  p_scene = (0.001*x, 0.001*z, -0.001*y)  of p_doc.
+Coordinate systems: the XR scene graph applies rotation X(-90deg) + a model
+scale (0.001 = mm to m by default, adjustable with the main-menu scale
+slider) to the document scene (View3DInventorXRViewer's "workplace", same as
+the workbench's doc_xr_transform), so scene (wSep) coords relate to document
+(mm) coords as  p_scene = (s*x, s*z, -s*y)  of p_doc with s = model scale.
 """
 
 import math
@@ -47,8 +48,20 @@ PRIMARY_HAND = locomotion.PRIMARY_HAND
 SECONDARY_HAND = locomotion.SECONDARY_HAND
 INTERNAL_PRIORITY = locomotion.INTERNAL_PRIORITY
 
-# scene <-> document conversion (rotation X(-90deg) + scale 0.001, see module doc)
-WORK_SCALE = 0.001
+# scene <-> document conversion (rotation X(-90deg) + model scale, see module doc)
+WORK_SCALE = 0.001  # default mm -> m scale, fallback when the VR API is missing
+
+
+def _model_scale():
+    """Current workplace model scale (mm -> m). The main-menu scale slider
+    changes it at runtime, so the conversions must not use a constant."""
+    try:
+        s = Gui.VR.modelScale()
+        if s and s > 0:
+            return s
+    except Exception:
+        pass
+    return WORK_SCALE
 # NB: App.Rotation(axis, angle) takes the angle in DEGREES
 _ROT_X_90 = App.Rotation(App.Vector(1, 0, 0), 90.0)    # scene -> doc rotation
 _ROT_X_M90 = App.Rotation(App.Vector(1, 0, 0), -90.0)  # doc -> scene rotation
@@ -59,12 +72,14 @@ def scene_to_doc_pnt(v):
     inside the scene graph) -> App.Vector in document (mm) space."""
     w = locomotion._world_placement().inverse()
     p = w.multVec(v)
-    return App.Vector(p.x / WORK_SCALE, -p.z / WORK_SCALE, p.y / WORK_SCALE)
+    s = _model_scale()
+    return App.Vector(p.x / s, -p.z / s, p.y / s)
 
 
 def doc_to_scene_pnt(v):
     w = locomotion._world_placement()
-    p = w.multVec(App.Vector(v.x * WORK_SCALE, v.z * WORK_SCALE, -v.y * WORK_SCALE))
+    s = _model_scale()
+    p = w.multVec(App.Vector(v.x * s, v.z * s, -v.y * s))
     return p
 
 

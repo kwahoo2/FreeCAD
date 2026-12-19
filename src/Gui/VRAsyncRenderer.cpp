@@ -1535,7 +1535,7 @@ void VRAsyncRenderer::run()
         // when viewed from behind (and made the id pass miss back-facing
         // triangles, so GPU picking failed from that side too).
         gl.glDisable(GL_CULL_FACE);
-        gl.glClearColor(0.0f, 0.0f, 0.8f, 1.0f);
+        gl.glClearColor(0.6f, 0.6f, 0.8f, 1.0f);
         gl.glUseProgram(prog);
         gl.glUniform3f(uLightDir, -0.4f, 0.8f, 0.45f);
         float wm[16];
@@ -1746,7 +1746,7 @@ void VRAsyncRenderer::run()
                 memcpy(lastPickNormal, curPickNormal, sizeof(curPickNormal));
             }
             // the id pass clears with (0,0,0,0) and unbinds the program; restore both
-            gl.glClearColor(0.0f, 0.0f, 0.8f, 1.0f);
+            gl.glClearColor(0.6f, 0.6f, 0.8f, 1.0f);
             gl.glUseProgram(prog);
             gl.glUniform1ui(uHighlightId, highlightEnabled.load() && !menuWin ? curPickId : 0u);
         }

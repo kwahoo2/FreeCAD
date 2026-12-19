@@ -27,6 +27,7 @@
 
 #include <Base/Console.h>
 #include "View3DInventorXRViewer.h"
+#include "VRAsyncRenderer.h"
 #include <App/Application.h>
 #include <QApplication>
 #include <cmath>
@@ -49,8 +50,10 @@ View3DInventorXRViewer::View3DInventorXRViewer() : CoinXRWidget()
     scale        = new SoScale         ;
     scale->scaleFactor.setValue(0.001f,0.001f,0.001f); // scale from mm to m as needed by the HMD
     workplace->addChild(scale);
+    vrSetModelScaleNode(scale);  // expose to Gui.VR.setModelScale (menu scale slider)
 
-    setBackgroundColor(SbColor(51,51,101));
+    // same background as the freecad-xr workbench
+    setBackgroundColor(SbColor(0.6f, 0.6f, 0.8f));
     basePosition = SbVec3f(0.0f, 0.5f, 0.8f);
 }
 View3DInventorXRViewer::~View3DInventorXRViewer()
@@ -73,8 +76,10 @@ void View3DInventorXRViewer::keyPressEvent(QKeyEvent *event)
 
     if (event->key() == Qt::Key_Plus) {
         scale->scaleFactor.setValue(scale->scaleFactor.getValue() * 2.0f) ;
+        if (asyncRendererPtr()) asyncRendererPtr()->sceneContentChanged();
     } else if (event->key() == Qt::Key_Minus) {
         scale->scaleFactor.setValue(scale->scaleFactor.getValue() * 0.2f) ;
+        if (asyncRendererPtr()) asyncRendererPtr()->sceneContentChanged();
     } else if (event->key() == Qt::Key_S) {
             basePosition += SbVec3f(0,0,increment) ;
     } else if (event->key() == Qt::Key_W) {
