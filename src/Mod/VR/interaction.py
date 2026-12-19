@@ -401,6 +401,7 @@ def process_edit_selection(widget):
     name = widget.name
     App.Console.PrintMessage("VR edit menu: %s\n" % name)
     if name == "close_button":
+        docInter.cancel_edit_mode()
         _edit_menu.hide_menu()
         _edit_menu.close_button.select(False)
     elif name == "del_obj_button":
@@ -423,6 +424,8 @@ def process_edit_selection(widget):
     set_status(docInter.get_selection_label())
     # button colors changed: the async renderer must re-extract the menu batches
     _notify_menu_content_changed()
+    # the selection may have changed (eg. object deleted): refresh Pad/Pocket
+    _edit_menu.update_feature_buttons(docInter.can_pad(), docInter.can_pocket())
 
 
 def _interact_select_mode(trig, just_pressed, just_released):
@@ -469,6 +472,8 @@ def _interact_select_mode(trig, just_pressed, just_released):
                     _edit_menu.update_location(
                         SbVec3f(origin.x, origin.y, origin.z),
                         SbRotation(pose[1].Q))
+                    _edit_menu.update_feature_buttons(
+                        docInter.can_pad(), docInter.can_pocket())
                     _edit_menu.show_menu()
             set_status(docInter.get_selection_label())
     else:

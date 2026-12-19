@@ -841,37 +841,31 @@ bool VRAsyncRenderer::extractMenusIfDirty()
     // menus are small: extract whole subtrees on the main thread (the label
     // resolver is main-thread only). Per-path extraction would miss sibling state
     // nodes (SoCoordinate3 next to the SoFaceSet quads), so traverse the whole
-    // subtree; switch children are forced visible during extraction (main thread,
-    // so no race) -- visibility is applied per frame at draw time anyway
+    // subtree. Switch states are respected during extraction (SoCallbackAction
+    // honors SoSwitch): a hidden menu or a hidden button (per-button visibility
+    // switch) stays out of the batch -- Python notifies menuContentChanged() on
+    // every visibility change, so the batch is re-extracted when a menu or
+    // button is shown again
     std::vector<Batch> chunks;
     for (auto* scene : scenes) {
         Batch b;
         if (scene) {
-            std::vector<SoSwitch*> switches;
-            std::function<void(SoNode*)> findSwitches = [&](SoNode* n) {
-                if (auto* sw = dynamic_cast<SoSwitch*>(n)) {
-                    switches.push_back(sw);
-                    return;
-                }
-                if (auto* g = dynamic_cast<SoGroup*>(n)) {
-                    for (int i = 0; i < g->getNumChildren(); i++)
-                        findSwitches(g->getChild(i));
-                }
-            };
-            findSwitches(scene);
-            std::vector<int> oldWhich;
-            for (auto* sw : switches) {
-                oldWhich.push_back(sw->whichChild.getValue());
-                sw->whichChild = SO_SWITCH_ALL;
-            }
             // the menu's location SoTransform must NOT be baked into the vertices:
-            // the pose is applied per frame at draw time (uWorld = menuPose)
+            // the pose is applied per frame at draw time (uWorld = menuPose).
+            // Only the pose transform is zeroed -- the direct SoTransform
+            // children of the top-level switch(es) under the scene root, exactly
+            // the nodes the per-frame pose readback uses -- so per-button
+            // location transforms (children of per-button switches) stay intact
             std::vector<SoTransform*> locs;
             std::vector<std::pair<SbVec3f, SbRotation>> oldLoc;
-            for (auto* sw : switches) {
-                if (auto* g = dynamic_cast<SoGroup*>(sw)) {
-                    for (int i = 0; i < g->getNumChildren(); i++) {
-                        if (auto* tr = dynamic_cast<SoTransform*>(g->getChild(i))) {
+            if (auto* root = dynamic_cast<SoGroup*>(scene)) {
+                for (int i = 0; i < root->getNumChildren(); i++) {
+                    auto* sw = dynamic_cast<SoSwitch*>(root->getChild(i));
+                    if (!sw) {
+                        continue;
+                    }
+                    for (int k = 0; k < sw->getNumChildren(); k++) {
+                        if (auto* tr = dynamic_cast<SoTransform*>(sw->getChild(k))) {
                             locs.push_back(tr);
                             oldLoc.push_back({tr->translation.getValue(), tr->rotation.getValue()});
                             tr->translation.setValue(SbVec3f(0.f, 0.f, 0.f));
@@ -881,8 +875,6 @@ bool VRAsyncRenderer::extractMenusIfDirty()
                 }
             }
             extractBatch(scene, b);
-            for (size_t i = 0; i < switches.size(); i++)
-                switches[i]->whichChild = oldWhich[i];
             for (size_t i = 0; i < locs.size(); i++) {
                 locs[i]->translation.setValue(oldLoc[i].first);
                 locs[i]->rotation.setValue(oldLoc[i].second);

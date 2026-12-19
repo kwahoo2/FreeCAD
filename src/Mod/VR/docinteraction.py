@@ -4,10 +4,11 @@
 # Ported from freecad-xr-workbench (documentInteraction.py, (c) 2024-2025
 # Adrian Przekwas, LGPL) to the built-in VR mode. All functions here work in
 # document coordinates (millimeters); the scene<->doc conversion happens in
-# interaction.py (the XR scene graph applies rotation X(-90deg) + scale 0.001,
+# interaction.py (the XR scene graph applies rotation X(-90deg) + model scale,
 # same as the workbench's doc_xr_transform).
 
 import math
+import time
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -542,6 +543,7 @@ def select_object(con_plac, view, point_coords=None):
 
 def clear_selection():
     Gui.Selection.clearSelection()
+    cancel_edit_mode()
     global curr_sel, curr_obj, curr_draggable_obj, drag_asm, drag_asm_plc, drag_root, grab_point_local, drag_axis, drag_joint, drag_self_axis, drag_self_joint, drag_rot
     curr_obj = None
     curr_sel = None
@@ -752,16 +754,27 @@ def drag_object(con_plac):
 
 def find_normal_sel():
     selection = Gui.Selection.getSelectionEx()
+    if not selection:
+        return None
     obj = selection[0].Object
+    if obj is None:
+        return None
     subs = selection[0].SubElementNames
     if not len(subs):
         return None
     sub = subs[0]
-    if sub.startswith('Face'):
-        face_index = int(sub.split('Face')[1])
+    if sub.startswith('Face') and sub[4:].isdigit():
+        face_index = int(sub[4:])
         # FreeCAD face index starts at 1
+        if face_index > len(obj.Shape.Faces):
+            return None
         face = obj.Shape.Faces[face_index - 1]
-        u, v = face.Surface.parameter(sel_pnt)
+        # point picked at edit start, not the (possibly stale) selection
+        # point - matters for curved faces; guards against None as well
+        point = edit_sel_pnt if edit_sel_pnt is not None else sel_pnt
+        if point is None:
+            return None
+        u, v = face.Surface.parameter(point)
         normal = face.normalAt(u, v)
         return normal
     else:
@@ -829,6 +842,7 @@ curr_feature_obj = None
 edit_sel_pnt = None
 edit_started = False
 length = 0
+_last_recompute_ts = 0.0
 
 
 def get_active_body():
@@ -873,8 +887,13 @@ def update_edit_transf(con_plac):
     if (edit_mode == EditMode.PAD
             or edit_mode == EditMode.POCKET):
         curr_feature_obj.UseCustomVector = True
-        # otherwise custom vector would produce wrong length in reality
-        curr_feature_obj.AlongSketchNormal = True
+        # Length is the distance dragged along Direction (the face normal).
+        # AlongSketchNormal must stay False: with True the engine rescales
+        # Length by 1/|Direction . sketchNormal| (FeatureExtrude.cpp), which
+        # distorts the length or fails with "direction is orthogonal to
+        # sketch's normal vector" when the profile normal differs from the
+        # selected face normal.
+        curr_feature_obj.AlongSketchNormal = False
         abs_length = abs(length)
         if abs_length < 0.1:  # avoid 0 length feature at the start of dragging
             abs_length = 0.1
@@ -884,7 +903,13 @@ def update_edit_transf(con_plac):
             curr_feature_obj.Reversed = False
         else:
             curr_feature_obj.Reversed = True
-        recompute()
+        # throttle recomputes during the drag (max ~20/s); the final state
+        # is always recomputed in set_finish_edit()
+        global _last_recompute_ts
+        now = time.monotonic()
+        if now - _last_recompute_ts >= 0.05:
+            _last_recompute_ts = now
+            recompute()
 
     return s_pnt
 
@@ -894,20 +919,21 @@ def _valid_profile_subobjs(obj, sub_objs):
     can replace the profile object (a Draft wire face is converted to a sketch,
     which has no Face* subelements); keeping stale subelement names produces an
     invalid feature with a null shape, so fall back to the whole object."""
-    if sub_objs == [''] or not hasattr(obj, 'Shape'):
+    if sub_objs == ['']:
         return sub_objs
-    shape = obj.Shape
-    if shape.isNull():
-        return ['']
     sub = sub_objs[0]
-    try:
-        if sub.startswith('Face'):
-            return sub_objs if 1 <= int(sub[4:]) <= len(shape.Faces) else ['']
-        if sub.startswith('Edge'):
-            return sub_objs if 1 <= int(sub[4:]) <= len(shape.Edges) else ['']
-    except ValueError:
+    if not sub:
+        return sub_objs
+    if not hasattr(obj, 'Shape') or obj.Shape.isNull():
         return ['']
-    return sub_objs
+    shape = obj.Shape
+    for prefix, attr in (('Face', 'Faces'), ('Edge', 'Edges'),
+                         ('Wire', 'Wires'), ('Vertex', 'Vertexes'),
+                         ('Shell', 'Shells'), ('Solid', 'Solids')):
+        if sub.startswith(prefix) and sub[len(prefix):].isdigit():
+            idx = int(sub[len(prefix):])
+            return sub_objs if 1 <= idx <= len(getattr(shape, attr)) else ['']
+    return ['']
 
 
 def set_start_edit(con_plac, view):
@@ -918,28 +944,40 @@ def set_start_edit(con_plac, view):
     vec_start = con_plac.Base
     vec_dir = -ray_axis
     info = view.getObjectInfoRay(vec_start, vec_dir)
-    global edit_sel_pnt
-    edit_sel_pnt = None
-    if (info):
-        edit_sel_pnt = info['PickedPoint']
-    else:
-        return
     global initial_edit_plac
-    initial_edit_plac = con_plac
     global curr_feature_obj, curr_obj
+    global edit_sel_pnt
+    global length
     selection = Gui.Selection.getSelectionEx()
+    if not selection:
+        print("Pad/Pocket failed, no object selected")
+        return
     curr_obj = selection[0].Object
     if not curr_obj:
-        print("Pad failed, no object selected")
+        print("Pad/Pocket failed, no object selected")
         return
+    edit_sel_pnt = None
+    length = 0
+    if (info):
+        # the ray must hit the profile object, otherwise the drag point
+        # would not lie on the profile plane
+        if info['Object'] != curr_obj.Name:
+            print("Pad/Pocket failed: ray hits", info['Object'],
+                  "instead of the selected", curr_obj.Name)
+            return
+        edit_sel_pnt = info['PickedPoint']
+    else:
+        print("Pad/Pocket failed: ray hits nothing")
+        return
+    initial_edit_plac = con_plac
     curr_feature_obj = None
+    # use the selected subelement (eg. a face) as the profile when one is
+    # selected - a whole-object profile only works for sketches/2D objects,
+    # while solids (eg. a cube-builder Box or a Body BaseFeature) must be
+    # padded/pocketed from the selected face
     sub_objs = ['', ]
     subs = selection[0].SubElementNames
-    if subs and subs[0].startswith('Face'):
-        # pad/pocket from the selected face of any solid (e.g. the tip of a
-        # Body); previously only Pad/Pocket selections kept their subelement,
-        # so a face selection on a plain solid silently used the whole object
-        # as the profile
+    if len(subs):
         sub_objs = [subs[0], ]
     if edit_mode == EditMode.PAD:
         body = find_add_body()
@@ -953,16 +991,15 @@ def set_start_edit(con_plac, view):
     elif edit_mode == EditMode.POCKET:
         # subtractive feature cannot be first, so don't allow Body creation
         body = find_add_body(allow_creation=False)
+        if body is None:
+            print("Pocket failed, no active Body")
+            return
         if not is_body_solid(body):
             print(f"Pocket failed, {body.Label} is not solid")
             return
         if not curr_obj:
             print("Pocket failed, no object selected")
             return
-        # only add when the object is not already in this body (re-adding an
-        # existing member falls into the exception path and clears the selection)
-        if curr_obj.getParentGeoFeatureGroup() is not body:
-            add_obj_to_body(curr_obj, body)
         curr_feature_obj = body.newObject('PartDesign::Pocket', 'Pocket')
         curr_feature_obj.Profile = (curr_obj, _valid_profile_subobjs(curr_obj, sub_objs))
         curr_obj.ViewObject.Visibility = False
@@ -985,6 +1022,53 @@ def set_finish_edit():
         global curr_feature_obj, curr_obj
         curr_obj = None
         curr_feature_obj = None
+
+
+def cancel_edit_mode():
+    """Disarm a pending Pad/Pocket mode that was never started."""
+    global edit_mode
+    edit_mode = EditMode.NONE
+
+
+def _sel_profile():
+    """Return (object, subelement) of the current selection or (None, '')."""
+    selection = Gui.Selection.getSelectionEx()
+    if not selection:
+        return None, ''
+    sel = selection[0]
+    if sel.Object is None:
+        return None, ''
+    subs = sel.SubElementNames
+    return sel.Object, (subs[0] if subs else '')
+
+
+def can_pad():
+    """True when the current selection can serve as a Pad profile."""
+    obj, sub = _sel_profile()
+    if obj is None:
+        return False
+    if sub:
+        # a face can be padded directly
+        return sub.startswith('Face') and sub[4:].isdigit()
+    # whole object: only 2D profiles (sketches, wires, standalone faces)
+    if not hasattr(obj, 'Shape') or obj.Shape.isNull():
+        return False
+    return len(obj.Shape.Solids) == 0
+
+
+def can_pocket():
+    """True when the current selection can serve as a Pocket profile.
+
+    A subtractive feature additionally needs an existing solid to subtract
+    from: the profile's own Body or the active one.
+    """
+    if not can_pad():
+        return False
+    obj, sub = _sel_profile()
+    parent_group = obj.getParentGeoFeatureGroup()
+    if parent_group and parent_group.TypeId == 'PartDesign::Body':
+        return is_body_solid(parent_group)
+    return is_body_solid(get_active_body())
 
 
 def create_pad():
@@ -1068,9 +1152,25 @@ def add_obj_to_body(obj, body):
             obj.Placement = body.getGlobalPlacement().inverse() * obj.Placement
         except Exception:  # some objects, like Part objs cannot be added directly
             obj.adjustRelativeLinks(body)
+            group_before = list(body.Group)
             body.ViewObject.dropObject(obj, None, '', [])
-            clear_selection()
-        curr_obj = obj
+            # dropObject converts a solid (eg. a cube-builder Box) into a
+            # BaseFeature wrapper inside the body - continue editing with
+            # the wrapper instead of aborting
+            new_objs = [o for o in body.Group if o not in group_before]
+            if new_objs:
+                curr_obj = new_objs[0]
+                sel = Gui.Selection.getSelectionEx()
+                if sel and sel[0].SubElementNames:
+                    sub = sel[0].SubElementNames[0]
+                    pts = sel[0].PickedPoints
+                    p = pts[0] if pts else App.Vector(0, 0, 0)
+                    Gui.Selection.clearSelection()
+                    Gui.Selection.addSelection(
+                        App.ActiveDocument.Name, curr_obj.Name, sub,
+                        p.x, p.y, p.z)
+            else:
+                clear_selection()
 
 
 # subtractive features require some solid to subtract from
